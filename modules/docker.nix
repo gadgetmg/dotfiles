@@ -1,11 +1,12 @@
 {
-  flake.modules.nixos.docker = _: {
+  flake.modules.nixos.docker = {pkgs, ...}: {
     virtualisation.podman = {
       enable = true;
       autoPrune.enable = true;
       dockerSocket.enable = true;
       dockerCompat = true;
     };
+    environment.systemPackages = with pkgs; [podman-compose];
     users.users.containers = {
       isSystemUser = true;
       autoSubUidGidRange = true;
