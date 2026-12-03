@@ -10,13 +10,13 @@
       ...
     }: let
       trunk = import inputs.trunk config;
-      # unstable = import inputs.unstable config;
+      unstable = import inputs.unstable config;
       config = {
         inherit system;
         config.allowUnfree = true;
       };
     in {
-      # inherit (unstable) opencode llama-swap nixd kmscon qemu virt-manager onedrive caido;
+      inherit (unstable) opencode nixd kmscon qemu virt-manager onedrive caido nvtop open-webui;
       zen = inputs'.zen-browser.packages.default;
 
       llama-cpp = trunk.llama-cpp-vulkan;
