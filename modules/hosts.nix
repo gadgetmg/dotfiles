@@ -4,14 +4,16 @@
       common
       kmscon
       sway
+      # plasma
       scx
       secureboot
       backups
-      snapshots
+      # snapshots
       llama
       wolf
       greetd
       teams
+      libvirt
       incus
       gaming
       colemak
