@@ -23,6 +23,7 @@
     environment = {
       localBinInPath = true;
       systemPackages = with pkgs; [
+        amdgpu_top
         bat
         bind
         btop
@@ -42,7 +43,7 @@
         ncmpcpp
         neovim
         net-tools
-        nvtopPackages.full
+        nvtop
         opencode
         openssl
         pass
