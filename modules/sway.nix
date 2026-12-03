@@ -17,10 +17,10 @@
       extraPortals = with pkgs; [xdg-desktop-portal-luminous];
       config.sway = lib.mkForce {
         default = "gtk";
-        "org.freedesktop.impl.portal.ScreenCast" = "luminous";
-        "org.freedesktop.impl.portal.ScreenShot" = "luminous";
+        "org.freedesktop.impl.portal.ScreenCast" = "wlr";
+        "org.freedesktop.impl.portal.ScreenShot" = "wlr";
         "org.freedesktop.impl.portal.RemoteDesktop" = "luminous";
-        "org.freedesktop.impl.portal.Settings" = "gtk;luminous";
+        "org.freedesktop.impl.portal.Settings" = "gtk";
         "org.freedesktop.impl.portal.Background" = "luminous";
         "org.freedesktop.impl.portal.Clipboard" = "luminous";
         "org.freedesktop.impl.portal.Usb" = "luminous";
@@ -29,7 +29,7 @@
 
     fonts = {
       enableDefaultPackages = true;
-      packages = with pkgs; [adwaita-fonts roboto roboto-serif noto-fonts nerd-fonts.iosevka];
+      packages = with pkgs; [adwaita-fonts roboto roboto-serif noto-fonts noto-fonts-color-emoji nerd-fonts.iosevka];
       fontconfig.defaultFonts = {
         sansSerif = ["Roboto Condensed"];
         serif = ["Roboto Serif"];
