@@ -4,11 +4,13 @@
     flake-input-patcher.url = "github:jfly/flake-input-patcher";
     import-tree.url = "github:vic/import-tree";
 
-    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-26.11";
+    unstable.url = "github:nixos/nixpkgs/nixos-unstable";
     trunk.url = "github:nixos/nixpkgs/master";
 
     nixos-hardware.url = "github:NixOS/nixos-hardware";
     nix-cachyos-kernel.url = "github:xddxdd/nix-cachyos-kernel/release";
+    hermes-agent.url = "github:NousResearch/hermes-agent/v0.23.5";
 
     gadgetmg-pkgs = {
       url = "github:gadgetmg/nix-packages";
@@ -81,28 +83,22 @@
       "https://cache.lantian.pub/lantian"
       "https://cache.xinux.uz"
       "https://nix-cache.tokidoki.dev/tokidoki"
+      "https://nix-hermes-agent.cachix.org"
     ];
   };
 
-  outputs = inputs: inputs.flake-parts.lib.mkFlake {inherit inputs;} (inputs.import-tree [./modules]);
-  #   outputs = unpatchedInputs: let
-  #     inherit (unpatchedInputs.flake-input-patcher.lib.x86_64-linux) patch fetchpatch;
-  #     inputs = patch {
-  #       inherit unpatchedInputs;
-  #       flakePath = ./.;
-  #       patchSpec = {
-  #         nixpkgs.patches = [
-  #           (fetchpatch {
-  #             name = "scx-loader: init at 1.1.1, add nixos module and test";
-  #             url = "https://github.com/NixOS/nixpkgs/pull/523462.diff";
-  #             excludes = [
-  #               "nixos/doc/manual/release-notes/rl-2611.section.md"
-  #             ];
-  #             hash = "sha256-O1+CkcIrtiYlCaecaXDa92sIz2uvuz3Dg9glnAv6Wpk=";
-  #           })
-  #         ];
-  #       };
-  #     };
-  #   in
-  #     inputs.flake-parts.lib.mkFlake {inherit inputs;} (inputs.import-tree [./modules]);
+  outputs = unpatchedInputs: let
+    inherit (unpatchedInputs.flake-input-patcher.lib.x86_64-linux) patch fetchpatch;
+    inputs = patch {
+      inherit unpatchedInputs;
+      flakePath = ./.;
+      patchSpec = {
+        hermes-agent.patches = [
+          ./patches/hermes-agent-llamacpp-router-props.diff
+          ./patches/hermes-agent-local-discovery-fix.diff
+        ];
+      };
+    };
+  in
+    inputs.flake-parts.lib.mkFlake {inherit inputs;} (inputs.import-tree [./modules]);
 }

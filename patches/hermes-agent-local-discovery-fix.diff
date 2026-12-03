@@ -1,0 +1,58 @@
+diff --git a/agent/model_metadata.py b/agent/model_metadata.py
+index 9e9670c0..68fbea8d 100644
+--- a/agent/model_metadata.py
++++ b/agent/model_metadata.py
+@@ -462,6 +462,12 @@ _URL_TO_PROVIDER: dict[str, str] = {
+     "ollama.com": "ollama-cloud",
+ }
+ 
++# Provider names that mean a hosted SaaS service, not a self-hosted inference server. Built from
++# the built-in table rows plus the Vertex name that is inferred by suffix rather than from a table
++# row. Custom self-hosted profile hostnames (auto-extended below, from $HERMES_HOME layers) must
++# NOT land in this set.
++_HOSTED_PROVIDER_NAMES: frozenset[str] = frozenset(set(_URL_TO_PROVIDER.values()) | {"vertex"})
++
+ # Auto-extend with provider-profile hostnames not already mapped.
+ try:
+     for _pp in _list_providers():
+@@ -730,8 +736,9 @@ def detect_local_server_type(base_url: str, api_key: str = "") -> Optional[str]:
+     # A hosted provider (api.openai.com, api.anthropic.com, ...) never runs Ollama/LM Studio/llama.cpp/vLLM:
+     # skip the waterfall so egress logs do not fill with 404s for /api/tags, /v1/props, /version (#61421).
+     # Local addresses are never in that table, and ollama.com is the one hosted host that does speak
+-    # Ollama's /api/tags, so it keeps the probe.
+-    if _infer_provider_from_url(normalized) not in (None, "ollama-cloud"):
++    # Ollama's /api/tags, so it keeps the probe. Custom self-hosted profiles (a profile claiming the
++    # user's own public/reverse-proxy host) keep the probe: it is local AI, not a hosted service.
++    if _infer_provider_from_url(normalized) in _HOSTED_PROVIDER_NAMES - {"ollama-cloud"}:
+         return None
+     server_url = _server_root(normalized)
+     lmstudio_url = _lmstudio_server_root(normalized)
+diff --git a/agent/process_transport.py b/agent/process_transport.py
+index d9147c90..e3fb838e 100644
+--- a/agent/process_transport.py
++++ b/agent/process_transport.py
+@@ -13,11 +13,21 @@ from typing import Any
+ 
+ 
+ def is_local_server(base_url: Any, provider: Any) -> bool:
+-    """A local or LAN HTTP server: one request slot, Ollama/llama.cpp probes, local-server copy."""
+-    from agent.model_metadata import is_local_endpoint
++    """A self-hosted inference server: one request slot, Ollama/llama.cpp probes, local-server copy.
++
++    Known hosted providers (api.openai.com, OpenRouter, Ollama Cloud, Vertex, ...) and
++    external-process providers (a child process behind a ``process://`` URL) are excluded.
++    """
++    from agent.model_metadata import _HOSTED_PROVIDER_NAMES, _infer_provider_from_url, _normalize_base_url, is_local_endpoint
+     from hermes_cli.runtime_provider_backends import _is_external_process_provider
+ 
+-    return bool(base_url) and is_local_endpoint(str(base_url)) and not _is_external_process_provider(str(provider or ""))
++    if not base_url:
++        return False
++    if _is_external_process_provider(str(provider or "")):
++        return False
++    if is_local_endpoint(str(base_url)):
++        return True
++    return _infer_provider_from_url(_normalize_base_url(str(base_url))) not in _HOSTED_PROVIDER_NAMES
+ 
+ 
+ def waits_like_local(base_url: Any, provider: Any) -> bool:
