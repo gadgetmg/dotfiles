@@ -22,6 +22,9 @@ alias kn="kubectl config set-context --current --namespace"
 
 alias -g -- --help='--help 2>&1 | bat --language=help --style=plain'
 
+alias ls="ls -la"
+alias amdgpu_top="amdgpu_top --dark-mode"
+
 bindkey -v
 eval "$(direnv hook zsh)"
 eval "$(starship init zsh)"

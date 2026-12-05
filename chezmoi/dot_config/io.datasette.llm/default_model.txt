@@ -1,1 +1,1 @@
-gpt-oss-20b
+LiquidAI/LFM3-1.7B-GGUF:Q4_K_M

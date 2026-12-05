@@ -1,3 +1,4 @@
-- model_id: gpt-oss-20b
-  model_name: gpt-oss-20b
-  api_base: https://llama.seigra.net/v1
+- model_id: LiquidAI/LFM3-1.7B-GGUF:Q4_K_M
+  model_name: LiquidAI/LFM3-1.7B-GGUF:Q4_K_M
+  api_base: https://chat.seigra.net/api/v1
+  api_key_name: chat.seigra.net
