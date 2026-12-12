@@ -59,6 +59,27 @@
         "type": "github"
       }
     },
+    "firecrawl-nix": {
+      "inputs": {
+        "nixpkgs": [
+          "unstable"
+        ],
+        "treefmt-nix": "treefmt-nix_2"
+      },
+      "locked": {
+        "lastModified": 1793593146,
+        "narHash": "sha256-jBAHzPVi7sCf6m3w5KnM23yELEZH+YXa0jXU7ndp7co=",
+        "owner": "stefanboca",
+        "repo": "firecrawl-nix",
+        "rev": "94187a76a5d3a6ef462524a03c48060d109a6846",
+        "type": "github"
+      },
+      "original": {
+        "owner": "stefanboca",
+        "repo": "firecrawl-nix",
+        "type": "github"
+      }
+    },
     "flake-compat": {
       "flake": false,
       "locked": {
@@ -942,6 +963,7 @@
       "inputs": {
         "ala-lape": "ala-lape",
         "disko": "disko",
+        "firecrawl-nix": "firecrawl-nix",
         "flake-input-patcher": "flake-input-patcher",
         "flake-parts": "flake-parts",
         "gadgetmg-pkgs": "gadgetmg-pkgs",
@@ -1095,6 +1117,27 @@
     "treefmt-nix_2": {
       "inputs": {
         "nixpkgs": [
+          "firecrawl-nix",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1791885023,
+        "narHash": "sha256-C3alQ2MEt0zVrUSho5NUDo3jmhbff72++bfwoqT9Omo=",
+        "owner": "numtide",
+        "repo": "treefmt-nix",
+        "rev": "0d6d739a833ba9a9c93034862e4a7b061a062a1c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numtide",
+        "repo": "treefmt-nix",
+        "type": "github"
+      }
+    },
+    "treefmt-nix_3": {
+      "inputs": {
+        "nixpkgs": [
           "wayland-pipewire-idle-inhibit",
           "nixpkgs"
         ]
@@ -1177,7 +1220,7 @@
           "unstable"
         ],
         "systems": "systems_3",
-        "treefmt-nix": "treefmt-nix_2"
+        "treefmt-nix": "treefmt-nix_3"
       },
       "locked": {
         "lastModified": 1773888879,

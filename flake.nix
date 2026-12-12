@@ -11,6 +11,7 @@
     nixos-hardware.url = "github:NixOS/nixos-hardware";
     nix-cachyos-kernel.url = "github:xddxdd/nix-cachyos-kernel/release";
     hermes-agent.url = "github:NousResearch/hermes-agent/v1.0.0";
+    zen-browser.url = "github:0xc000022070/zen-browser-flake";
 
     nur = {
       url = "github:nix-community/NUR";
@@ -62,11 +63,6 @@
       inputs.nixpkgs.follows = "unstable";
     };
 
-    zen-browser = {
-      url = "github:0xc000022070/zen-browser-flake";
-      # inputs.nixpkgs.follows = "unstable";
-    };
-
     ala-lape = {
       url = "git+https://git.madhouse-project.org/algernon/ala-lape.git";
       inputs.nixpkgs.follows = "unstable";
@@ -79,6 +75,11 @@
 
     radiance-nix = {
       url = "github:ewtodd/radiance-nix";
+      inputs.nixpkgs.follows = "unstable";
+    };
+
+    firecrawl-nix = {
+      url = "github:stefanboca/firecrawl-nix";
       inputs.nixpkgs.follows = "unstable";
     };
   };

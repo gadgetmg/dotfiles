@@ -6,7 +6,10 @@
       config,
       ...
     }: {
-      imports = [inputs.sops-nix.nixosModules.sops];
+      imports = [
+        inputs.sops-nix.nixosModules.sops
+        inputs.firecrawl-nix.nixosModules.default
+      ];
 
       sops.secrets = {
         "caddy.env" = {
@@ -15,7 +18,6 @@
           mode = "440";
         };
         "hermes-agent.env".sopsFile = ./secrets.yaml;
-        "searx.env".sopsFile = ./secrets.yaml;
       };
 
       environment.systemPackages = with pkgs; [llama-cpp hermes-desktop strata radiance];
@@ -31,7 +33,6 @@
 
       systemd.tmpfiles.rules = [
         "d /var/lib/hermes/.hermes 0750 10000 10000 -"
-        "d /var/lib/camofox/.camofox 0750 10000 10000 -"
       ];
 
       virtualisation.oci-containers.containers = {
@@ -46,27 +47,19 @@
             HERMES_DASHBOARD = "1";
             HERMES_DASHBOARD_PUBLIC_URL = "https://hermes.seigra.net";
             HERMES_DASHBOARD_SESSION_TOKEN = "insecure";
-            CAMOFOX_URL = "http://localhost:9377";
-            SEARXNG_URL = "https://search.seigra.net";
+            BU_CDP_URL = "http://localhost:9222";
+            FIRECRAWL_API_URL = "http://localhost:3002";
           };
           environmentFiles = [config.sops.secrets."hermes-agent.env".path];
           cmd = ["gateway" "run"];
         };
 
-        camofox = {
-          image = "ghcr.io/jo-inc/camofox-browser:1.19.0";
+        clearcote = {
+          image = "docker.io/teamflatearth/clearcote";
           autoStart = true;
-          ports = [
-            "127.0.0.1:9377:9377"
-            "127.0.0.1:6080:6080"
-          ];
-          volumes = [
-            "/var/lib/camofox/.camofox:/root/.camofox"
-          ];
-          environment = {
-            ENABLE_VNC = "1";
-            VNC_BIND = "0.0.0.0";
-          };
+          volumes = ["clearcote-cache:/opt/xdg-cache"];
+          extraOptions = ["--shm-size=1g" "--security-opt" "seccomp=${builtins.toFile "clearcote-seccomp.json" (builtins.readFile ./clearcote-seccomp.json)}"];
+          ports = ["127.0.0.1:9222:9222"];
         };
       };
 
@@ -76,6 +69,7 @@
           enable = true;
           validateConfigFile = false;
           settings = let
+            # Helper to launch llama-server in llama-swap with specified settings + opinionated defaults
             llama-server = hf-repo: settings:
               toString [
                 (lib.getExe' pkgs.llama-cpp "llama-server")
@@ -97,6 +91,7 @@
                     }
                     // settings))
               ];
+            # Helper to launch strata
             strata = family: model: settings: let
               installArgs = toString [
                 (lib.cli.toCommandLine
@@ -123,6 +118,7 @@
                 '')
                 "\${PORT}"
               ];
+            # Helper to launch radiance
             radiance = name: model: settings: let
               config = pkgs.writeText "radiance.json" (builtins.toJSON {
                 memory = {
@@ -198,20 +194,7 @@
           port = 8081;
         };
 
-        searx = {
-          enable = true;
-          settings = {
-            server.port = 8082;
-            search.formats = ["html" "json"];
-            engines = [
-              {
-                name = "brave";
-                disabled = true;
-              }
-            ];
-          };
-          environmentFile = config.sops.secrets."searx.env".path;
-        };
+        firecrawl.enable = true;
 
         caddy = {
           enable = true;
@@ -234,13 +217,6 @@
             '';
             "chat.seigra.net".extraConfig = ''
               reverse_proxy http://localhost:${toString config.services.open-webui.port}
-              tls {
-                propagation_timeout -1
-                propagation_delay 10s
-              }
-            '';
-            "search.seigra.net".extraConfig = ''
-              reverse_proxy http://localhost:${toString config.services.searx.settings.server.port}
               tls {
                 propagation_timeout -1
                 propagation_delay 10s
@@ -279,36 +255,6 @@
             User = "llama-swap";
             Group = "llama-swap";
             DynamicUser = lib.mkForce false;
-          };
-        };
-
-        donsetch = {
-          description = "donsetch - Web fetch, search, and crawl for AI agents.";
-          documentation = ["https://github.com/dondai44423/donsetch"];
-          wantedBy = ["multi-user.target"];
-          after = ["network.target"];
-          serviceConfig = {
-            Type = "simple";
-            ExecStart = lib.escapeShellArgs [
-              (lib.getExe pkgs.mcp-proxy)
-              "--port"
-              "8765"
-              "--"
-              (lib.getExe pkgs.donsetch)
-              "mcp"
-            ];
-            Restart = "on-failure";
-            RestartSec = "5s";
-            User = "donsetch";
-            DynamicUser = true;
-            PrivateDevices = false;
-            WorkingDirectory = "/var/lib/donsetch";
-            StateDirectory = "donsetch";
-          };
-          path = with pkgs; [xvfb];
-          environment = {
-            HOME = "/var/lib/donsetch";
-            DONSETCH_SEARCH__SEARXNG_URL = "https://search.seigra.net";
           };
         };
       };
