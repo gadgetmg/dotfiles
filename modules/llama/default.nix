@@ -36,7 +36,7 @@
 
       virtualisation.oci-containers.containers = {
         hermes-agent = {
-          image = "docker.io/nousresearch/hermes-agent:v1.0.0";
+          image = "docker.io/nousresearch/hermes-agent:v1.0.2";
           autoStart = true;
           extraOptions = ["--network=host"];
           volumes = [
