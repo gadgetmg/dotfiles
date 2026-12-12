@@ -10,7 +10,12 @@
 
     nixos-hardware.url = "github:NixOS/nixos-hardware";
     nix-cachyos-kernel.url = "github:xddxdd/nix-cachyos-kernel/release";
-    hermes-agent.url = "github:NousResearch/hermes-agent/v0.23.5";
+    hermes-agent.url = "github:NousResearch/hermes-agent/v1.0.0";
+
+    nur = {
+      url = "github:nix-community/NUR";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
 
     gadgetmg-pkgs = {
       url = "github:gadgetmg/nix-packages";
@@ -71,6 +76,11 @@
       url = "github:rafaelrc7/wayland-pipewire-idle-inhibit";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+
+    radiance-nix = {
+      url = "github:ewtodd/radiance-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   nixConfig = {
@@ -81,9 +91,12 @@
       "https://nix-community.cachix.org"
       "https://nix-gaming.cachix.org"
       "https://cache.lantian.pub/lantian"
-      "https://cache.xinux.uz"
+      # "https://cache.xinux.uz"
       "https://nix-cache.tokidoki.dev/tokidoki"
       "https://nix-hermes-agent.cachix.org"
+      "https://cache.numtide.com"
+      "https://mtech.cachix.org"
+      "https://cache.ethanwtodd.com"
     ];
   };
 
@@ -92,12 +105,7 @@
     inputs = patch {
       inherit unpatchedInputs;
       flakePath = ./.;
-      patchSpec = {
-        hermes-agent.patches = [
-          ./patches/hermes-agent-llamacpp-router-props.diff
-          ./patches/hermes-agent-local-discovery-fix.diff
-        ];
-      };
+      patchSpec = {};
     };
   in
     inputs.flake-parts.lib.mkFlake {inherit inputs;} (inputs.import-tree [./modules]);

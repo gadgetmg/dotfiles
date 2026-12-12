@@ -13,6 +13,7 @@
         inputs.nix-gaming-edge.overlays.proton-cachyos
         inputs.ala-lape.overlays.default
         inputs.gadgetmg-pkgs.overlays.default
+        inputs.nur.overlays.default
         inputs.self.overlays.overrides
         inputs.self.overlays.upstream
       ];

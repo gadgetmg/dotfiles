@@ -43,13 +43,13 @@
         ncmpcpp
         neovim
         net-tools
-        nvtop
         opencode
         openssl
         pass
         python3
         rclone
         ripgrep
+        rocmPackages.rocm-smi
         skim
         starship
         tcpdump

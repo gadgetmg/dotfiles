@@ -7,6 +7,7 @@
       inputs.self.modules.nixos.ssd
       inputs.disko.nixosModules.disko
     ];
+    boot.kernelParams = ["ttm.pages_limit=16252928" "ttm.page_pool_size=16252928"]; # 62 GiB
     nixpkgs.hostPlatform = "x86_64-linux";
     networking = {
       hostName = "carbon";

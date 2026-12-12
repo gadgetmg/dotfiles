@@ -10,6 +10,9 @@
 
     programs = {
       sway.enable = true;
+      sway.extraSessionCommands = ''
+        export WLR_RENDERER=pixman
+      '';
       nm-applet.enable = true;
     };
 

@@ -9,27 +9,19 @@
       system,
       ...
     }: let
-      trunk = import inputs.trunk config;
-      unstable = import inputs.unstable config;
       config = {
         inherit system;
-        config.allowUnfree = true;
+        config = {
+          allowUnfree = true;
+          rocmSupport = true;
+        };
       };
+      trunk = import inputs.trunk config;
+      unstable = import inputs.unstable config;
     in {
-      inherit (unstable) opencode nixd kmscon qemu virt-manager onedrive caido nvtop open-webui;
+      inherit (unstable) opencode onedrive caido llama-cpp;
+      inherit (trunk) llama-swap;
       zen = inputs'.zen-browser.packages.default;
-
-      llama-cpp = trunk.llama-cpp-vulkan;
-      # llama-cpp = (trunk.llama-cpp.overrideAttrs
-      #   (previousAttrs: {
-      #     patches =
-      #       (previousAttrs.patches or [])
-      #       ++ [
-      #         (final.fetchpatch {
-      #           url = "https://github.com/ggml-org/llama.cpp/pull/28243.patch";
-      #           hash = "sha256-4NfwObukSL4l6ljrm85Apsy4QC06u7D9S54ML8QAIEM=";
-      #         })
-      #       ];
-      #   })).override {vulkanSupport = true;};
+      radiance = inputs'.radiance-nix.packages.default;
     });
 }

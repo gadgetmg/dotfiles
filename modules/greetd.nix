@@ -46,6 +46,9 @@
         };
       };
     };
+    systemd.services.greetd.environment = {
+      WLR_RENDERER = "pixman";
+    };
 
     programs.gnupg.agent = {
       enable = true;

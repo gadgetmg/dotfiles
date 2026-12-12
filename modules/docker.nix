@@ -14,5 +14,9 @@
     };
     users.groups.containers = {};
     users.users."matt".extraGroups = ["podman"];
+    systemd.user.services.podman = {
+      after = ["default.target"];
+      wantedBy = ["default.target"];
+    };
   };
 }
