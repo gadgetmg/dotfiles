@@ -82,6 +82,11 @@
       url = "github:stefanboca/firecrawl-nix";
       inputs.nixpkgs.follows = "unstable";
     };
+
+    camoufox-nix = {
+      url = "github:maximoffua/camoufox-nix";
+      inputs.nixpkgs.follows = "unstable";
+    };
   };
 
   nixConfig = {

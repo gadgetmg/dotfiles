@@ -9,6 +9,7 @@
       imports = [
         inputs.sops-nix.nixosModules.sops
         inputs.firecrawl-nix.nixosModules.default
+        inputs.self.nixosModules.foxbridge
       ];
 
       sops.secrets = {
@@ -54,17 +55,14 @@
           environmentFiles = [config.sops.secrets."hermes-agent.env".path];
           cmd = ["gateway" "run"];
         };
-
-        clearcote = {
-          image = "docker.io/teamflatearth/clearcote";
-          autoStart = true;
-          volumes = ["clearcote-cache:/opt/xdg-cache"];
-          extraOptions = ["--shm-size=1g" "--security-opt" "seccomp=${builtins.toFile "clearcote-seccomp.json" (builtins.readFile ./clearcote-seccomp.json)}"];
-          ports = ["127.0.0.1:9222:9222"];
-        };
       };
 
       services = {
+        foxbridge = {
+          enable = true;
+          camoufoxPackage = pkgs.camoufox-bin;
+        };
+
         llama-swap = {
           port = 8080;
           enable = true;
