@@ -33,6 +33,7 @@
 
       systemd.tmpfiles.rules = [
         "d /var/lib/hermes/.hermes 0750 10000 10000 -"
+        "d /var/cache/llama-swap/radiance 0750 llama-swap llama-swap -"
       ];
 
       virtualisation.oci-containers.containers = {
@@ -122,13 +123,13 @@
             radiance = name: model: settings: let
               config = pkgs.writeText "radiance.json" (builtins.toJSON {
                 memory = {
-                  gpu-headroom-mib = 0;
                   host-headroom-mib = 0;
                   queue-reserve = 1;
                 };
                 server = {
                   allow-host = "llama.seigra.net";
                   host = "127.0.0.1";
+                  capabilities-cache = "/var/cache/llama-swap/radiance/capabilities.cache";
                 };
                 models = {
                   "${name}" =
@@ -138,6 +139,9 @@
                       kv-cache-dtype = "i8";
                       ngram-placement = "disk";
                       vision-tower-placement = "ram";
+                      prefix-cache-mib = "16384";
+                      prefix-cache-save = "/var/cache/llama-swap/radiance/${lib.strings.replaceString "/" "_" name}_prefix.cache";
+                      expert-stats = "/var/cache/llama-swap/radiance/${lib.strings.replaceString "/" "_" name}_expert.stats";
                     }
                     // settings;
                 };
@@ -152,37 +156,51 @@
           in {
             store.path = "/var/cache/llama-swap/metrics.db";
             healthCheckTimeout = 900;
+            upstream = {
+              ignorePaths = [
+                "^\\/history"
+              ];
+            };
             models = {
               "qwen/qwen4-35b-a3b" = {
                 cmd = radiance "qwen/qwen4-35b-a3b" "/opt/models/qwen4-35b-a3b-iq4r-v4-df2.rad" {
                   placement = "expert_tiered";
-                  max-model-len = 524288; # 512k
-                  host-pool-mib = 32768;
-                  max-num-seqs = 2;
+                  max-model-len = 1048576; # 1M
+                  host-pool-mib = 16384;
+                  max-num-seqs = 8;
+                  kv-cache-dtype = "i6r";
+                };
+              };
+              "qwen/qwen4-35b-a3b:uncensored" = {
+                cmd = radiance "qwen/qwen4-35b-a3b" "/opt/models/qwen4-35b-a3b-uncensored-iq4r-v4-df2.rad" {
+                  placement = "expert_tiered";
+                  max-model-len = 1048576; # 1M
+                  host-pool-mib = 16384;
+                  max-num-seqs = 8;
+                  kv-cache-dtype = "i6r";
                 };
               };
               "thinkingmachines/inkling-2-mini" = {
                 cmd = radiance "thinkingmachines/inkling-2-mini" "/opt/models/inkling-2-mini-iq4r-v4.rad" {
                   placement = "expert_tiered";
-                  max-model-len = 524288; # 512k
-                  host-pool-mib = 32768;
-                  max-num-seqs = 2;
+                  max-model-len = 1048576; # 1M
+                  host-pool-mib = 16384;
+                  max-num-seqs = 8;
                 };
               };
               "qwen/qwen3.8-27b" = {
-                cmd = radiance "qwen/qwen3.8-27b" "/opt/models/qwen3.8-27b-iq3r-v4.rad" {
-                  max-model-len = 114688; # 112k
+                cmd = radiance "qwen/qwen3.8-27b" "/opt/models/qwen3.8-27b-iq3r-s-v4.rad" {
+                  max-model-len = 131072; # 128k
                   max-num-seqs = 2;
                   kv-cache-dtype = "i4r";
-                  state-cache-dtype = "f16";
                 };
               };
               "liquid/lfm-3-1.7b" = {
                 cmd = radiance "liquid/lfm-3-1.7b" "/opt/models/lfm3-1.7b-iq8r.rad" {
-                  max-num-seqs = 16;
                   vision-tower-placement = "vram";
                   default-max-tokens = 2097152;
                   max-model-len = 262144;
+                  max-num-seqs = 16;
                 };
               };
             };
@@ -248,13 +266,12 @@
               rocmPackages.rocm-smi
               libdrm
             ]);
-            HOME = "/var/cache/llama-swap";
-            STRATA_ALLOWED_HOSTS = "llama.seigra.net";
           };
           serviceConfig = {
             User = "llama-swap";
             Group = "llama-swap";
             DynamicUser = lib.mkForce false;
+            LimitMEMLOCK = "infinity";
           };
         };
       };
