@@ -39,17 +39,20 @@
 
       virtualisation.oci-containers.containers = {
         hermes-agent = {
-          image = "docker.io/nousresearch/hermes-agent:v1.0.2";
+          image = "docker.io/nousresearch/hermes-agent:v1.0.4";
           autoStart = true;
           extraOptions = ["--network=host"];
           volumes = [
-            "/var/lib/hermes/.hermes:/opt/data"
+            "/var/lib/hermes/.hermes:/var/lib/hermes/.hermes"
+            "/var/run/docker.sock:/var/run/docker.sock"
           ];
           environment = {
+            HERMES_HOME = "/var/lib/hermes/.hermes";
+            HERMES_WRITE_SAFE_ROOT = "/var/lib/hermes/.hermes";
             HERMES_DASHBOARD = "1";
             HERMES_DASHBOARD_PUBLIC_URL = "https://hermes.seigra.net";
             HERMES_DASHBOARD_SESSION_TOKEN = "insecure";
-            BU_CDP_URL = "http://localhost:9222";
+            BROWSER_CDP_URL = "http://localhost:9222";
             FIRECRAWL_API_URL = "http://localhost:3002";
           };
           environmentFiles = [config.sops.secrets."hermes-agent.env".path];
@@ -60,7 +63,8 @@
       services = {
         foxbridge = {
           enable = true;
-          camoufoxPackage = pkgs.camoufox-bin;
+          backend = "bidi";
+          camoufox.package = pkgs.camoufox-bin;
         };
 
         llama-swap = {

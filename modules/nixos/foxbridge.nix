@@ -18,13 +18,6 @@
         description = "The Foxbridge CDP proxy package to run.";
       };
 
-      camoufoxPackage = mkOption {
-        type = types.package;
-        default = pkgs.camoufox;
-        defaultText = lib.literalExpression "pkgs.camoufox";
-        description = "The Camoufox (anti-detect Firefox) package Foxbridge launches.";
-      };
-
       user = mkOption {
         type = types.str;
         default = "foxbridge";
@@ -56,14 +49,11 @@
       };
 
       camoufox = {
-        humanize = mkOption {
-          type = types.bool;
-          default = true;
-          description = ''
-            Enable Camoufox `humanize` (natural mouse trajectories and delays),
-            delivered as CAMOU_CONFIG_1='{"humanize":true}' — the env-var config
-            channel Camoufox reads (small config fits a single 32767-byte chunk).
-          '';
+        package = mkOption {
+          type = types.package;
+          default = pkgs.camoufox;
+          defaultText = lib.literalExpression "pkgs.camoufox";
+          description = "The Camoufox (anti-detect Firefox) package Foxbridge launches.";
         };
       };
     };
@@ -95,15 +85,11 @@
           Group = cfg.group;
           WorkingDirectory = cfg.stateDir;
 
-          ExecStart = "${lib.getExe cfg.package} --port ${toString cfg.port} --backend ${cfg.backend} --binary ${lib.getExe cfg.camoufoxPackage} --headless";
+          ExecStart = "${lib.getExe cfg.package} --port ${toString cfg.port} --backend ${cfg.backend} --binary ${lib.getExe cfg.camoufox.package} --headless";
 
-          Environment =
-            [
-              "HOME=${cfg.stateDir}"
-            ]
-            ++ lib.optionals cfg.camoufox.humanize [
-              "CAMOU_CONFIG_1=${builtins.toJSON {humanize = true;}}"
-            ];
+          Environment = [
+            "HOME=${cfg.stateDir}"
+          ];
 
           Restart = "on-failure";
           RestartSec = 3;

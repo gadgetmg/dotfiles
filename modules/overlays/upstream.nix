@@ -25,13 +25,13 @@
       zen = inputs'.zen-browser.packages.default;
       radiance = inputs'.radiance-nix.packages.default;
       foxbridge = prev.foxbridge.overrideAttrs (previousAttrs: rec {
-        version = "64c335e";
+        version = "bf20e53";
 
         src = fetchFromGitHub {
-          owner = "shantanugoel";
+          owner = "abdoosh100";
           repo = "foxbridge";
           rev = "${version}";
-          hash = "sha256-Q6NjZSXf/xYQ5D5NjRjs6VoLwOuEytXtnyliES4z8fw=";
+          hash = "sha256-BElddqSuucAol3klENBu8fdzrPo2vMudg+Q86gXLsQ0=";
         };
       });
     });
