@@ -111,7 +111,15 @@
     inputs = patch {
       inherit unpatchedInputs;
       flakePath = ./.;
-      patchSpec = {};
+      patchSpec = {
+        nixpkgs.patches = [
+          # restic: readd fusermount patch
+          (fetchpatch {
+            url = "https://github.com/NixOS/nixpkgs/pull/601242.patch";
+            hash = "sha256-xOIrswBAVkgbJunYAefy0a/T1yAmRZcDkaUvFwyvaGE=";
+          })
+        ];
+      };
     };
   in
     inputs.flake-parts.lib.mkFlake {inherit inputs;} (inputs.import-tree [./modules]);

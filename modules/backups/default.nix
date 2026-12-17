@@ -1,6 +1,7 @@
 {inputs, ...}: {
   flake.modules.nixos.backups = {
     config,
+    pkgs,
     lib,
     ...
   }: {
@@ -27,7 +28,12 @@
       extraBackupArgs = ["--verbose" "--one-file-system"];
       inhibitsSleep = true;
       environmentFile = "/run/secrets/restic.env";
-      pruneOpts = ["--keep-daily 7"];
+      pruneOpts = [
+        "--keep-within-daily 7d"
+        "--keep-within-weekly 1m"
+        "--keep-within-monthly 1y"
+      ];
     };
+    systemd.services.restic-backups-nas.path = with pkgs; [fuse];
   };
 }
