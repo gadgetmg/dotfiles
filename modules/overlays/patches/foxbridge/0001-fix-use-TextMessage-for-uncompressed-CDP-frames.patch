@@ -1,0 +1,55 @@
+From f796f2027a1cd73882d8dc7fd98ce09126b8a5f4 Mon Sep 17 00:00:00 2001
+From: void0x14 <aulac785@gmail.com>
+Date: Fri, 29 May 2026 12:36:18 +0300
+Subject: [PATCH 01/20] fix: use TextMessage for uncompressed CDP frames
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+BinaryMessage (opcode 0x02) was always sent regardless of compression
+state. CDP wire format is JSON text — engine recvWsTextAlloc only
+handles TEXT (0x01) and CONTINUATION (0x00) frames, causing WsFrameError.
+
+- Send: TextMessage when compress=false, BinaryMessage when compress=true
+- SendBatch: same fix
+
+SOURCE: Chrome DevTools Protocol — wire format is JSON text frames
+SOURCE: RFC 6455 Section 5.2 — opcode 0x01 = text, 0x02 = binary
+---
+ pkg/cdp/server.go | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/pkg/cdp/server.go b/pkg/cdp/server.go
+index b4f9df9..af77c61 100644
+--- a/pkg/cdp/server.go
++++ b/pkg/cdp/server.go
+@@ -61,8 +61,10 @@ func (c *Connection) Send(msg *Message) error {
+ 	c.writeMu.Lock()
+ 	defer c.writeMu.Unlock()
+ 	
+-	// Option 1: Binary framing (more efficient than text)
+-	msgType := websocket.BinaryMessage
++	// CDP messages are JSON text — use TextMessage (opcode 0x01) unless compressed.
++	// SOURCE: Chrome DevTools Protocol — wire format is JSON text frames
++	// BinaryMessage (opcode 0x02) is only used when payload is compressed (flate).
++	msgType := websocket.TextMessage
+ 	if c.compress {
+ 		msgType = websocket.BinaryMessage
+ 	}
+@@ -93,7 +95,12 @@ func (c *Connection) SendBatch(msgs []Message) error {
+ 	c.writeMu.Lock()
+ 	defer c.writeMu.Unlock()
+ 	
+-	msgType := websocket.BinaryMessage
++	// Use TextMessage for uncompressed, BinaryMessage for compressed.
++	// SOURCE: Chrome DevTools Protocol — wire format is JSON text frames
++	msgType := websocket.TextMessage
++	if c.compress {
++		msgType = websocket.BinaryMessage
++	}
+ 	if err := c.ws.WriteMessage(msgType, data); err != nil {
+ 		return err
+ 	}
+-- 
+2.56.1
+

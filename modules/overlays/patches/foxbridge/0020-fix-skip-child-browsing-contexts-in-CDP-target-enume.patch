@@ -1,0 +1,272 @@
+From b4af647ee1543d547dbfafadd96bba36f4fafbfb Mon Sep 17 00:00:00 2001
+From: foxbridge-merge <merge@local>
+Date: Wed, 16 Dec 2026 22:20:26 +0000
+Subject: [PATCH 20/20] fix: skip child browsing contexts in CDP target
+ enumeration (phantom-target fix)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Re-applied from the local build patch — abdoosh100's agent-browser-045-parity
+branch does NOT carry this fix. Without it every iframe/child navigable is
+announced as a top-level type='page' CDP target (onContextCreated ignores the
+W3C BiDi contextCreated 'parent' field), which caused the phantom-target and
+vault origin-detection failures. onContextCreated/onContextDestroyed now skip
+contexts with parent != null; child events remain harmless browser-level
+broadcasts. Includes contexts_test.go (5 tests).
+---
+ pkg/backend/bidi/client.go        |  56 +++++++++---
+ pkg/backend/bidi/contexts_test.go | 147 ++++++++++++++++++++++++++++++
+ 2 files changed, 192 insertions(+), 11 deletions(-)
+ create mode 100644 pkg/backend/bidi/contexts_test.go
+
+diff --git a/pkg/backend/bidi/client.go b/pkg/backend/bidi/client.go
+index e6cd34a..e5915e4 100644
+--- a/pkg/backend/bidi/client.go
++++ b/pkg/backend/bidi/client.go
+@@ -55,11 +55,12 @@ type Client struct {
+ 	closeOnce sync.Once
+ 
+ 	// BiDi state
+-	contextMap   map[string]string // juggler sessionID → BiDi browsing context ID
+-	realmMap     map[string]string // BiDi realm ID → BiDi browsing context ID
+-	contextMu    sync.RWMutex
+-	subscribed   bool
+-	interceptIDs []string // BiDi intercept IDs for cleanup
++	contextMap    map[string]string // juggler sessionID → BiDi browsing context ID
++	realmMap      map[string]string // BiDi realm ID → BiDi browsing context ID
++	childContexts map[string]bool   // child navigable (iframe) contexts — never announced as CDP targets
++	contextMu     sync.RWMutex
++	subscribed    bool
++	interceptIDs  []string // BiDi intercept IDs for cleanup
+ 
+ 	// activeContexts tracks browsing contexts that have been activated, so
+ 	// input does not re-activate on every single event.
+@@ -82,12 +83,13 @@ type Client struct {
+ // NewClient creates a BiDi client over the given WebSocket transport.
+ func NewClient(transport *WSTransport) *Client {
+ 	c := &Client{
+-		transport:  transport,
+-		pending:    make(map[int]chan *Message),
+-		handlers:   make(map[string][]backend.EventHandler),
+-		done:       make(chan struct{}),
+-		contextMap: make(map[string]string),
+-		realmMap:   make(map[string]string),
++		transport:     transport,
++		pending:       make(map[int]chan *Message),
++		handlers:      make(map[string][]backend.EventHandler),
++		done:          make(chan struct{}),
++		contextMap:    make(map[string]string),
++		realmMap:      make(map[string]string),
++		childContexts: make(map[string]bool),
+ 
+ 		activeContexts: make(map[string]bool),
+ 	}
+@@ -2341,10 +2343,35 @@ func (c *Client) onContextCreated(params map[string]interface{}) {
+ 		return
+ 	}
+ 
++	// The W3C BiDi spec emits browsingContext.contextCreated recursively for
++	// every child navigable (iframe/frame), and child contexts carry a non-null
++	// "parent" field:
++	// https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextCreated
++	// Chrome's CDP never enumerates frames as targets — Target.getTargets lists
++	// top-level targets only. Announcing child contexts as targets made every
++	// iframe on every page show up as a type="page" target alongside real tabs
++	// (0×0 viewport), and clients attached to those invisible frame contexts
++	// instead of the real page. Keep the context in contextMap so realm and
++	// network events still resolve through it, but do not announce it.
++	isChild := false
++	if parent, _ := params["parent"].(string); parent != "" {
++		isChild = true
++	}
++
+ 	c.contextMu.Lock()
+ 	c.contextMap[ctxID] = ctxID
++	if isChild {
++		if c.childContexts == nil {
++			c.childContexts = make(map[string]bool)
++		}
++		c.childContexts[ctxID] = true
++	}
+ 	c.contextMu.Unlock()
+ 
++	if isChild {
++		return
++	}
++
+ 	jugglerParams, _ := json.Marshal(map[string]interface{}{
+ 		"sessionId": ctxID,
+ 		"targetInfo": map[string]interface{}{
+@@ -2365,8 +2392,15 @@ func (c *Client) onContextDestroyed(params map[string]interface{}) {
+ 
+ 	c.contextMu.Lock()
+ 	delete(c.contextMap, ctxID)
++	isChild := c.childContexts[ctxID]
++	delete(c.childContexts, ctxID)
+ 	c.contextMu.Unlock()
+ 
++	if isChild {
++		// Never announced as a target — nothing to detach.
++		return
++	}
++
+ 	jugglerParams, _ := json.Marshal(map[string]interface{}{
+ 		"sessionId": ctxID,
+ 		"targetId":  ctxID,
+diff --git a/pkg/backend/bidi/contexts_test.go b/pkg/backend/bidi/contexts_test.go
+new file mode 100644
+index 0000000..e3db90f
+--- /dev/null
++++ b/pkg/backend/bidi/contexts_test.go
+@@ -0,0 +1,147 @@
++package bidi
++
++import (
++	"encoding/json"
++	"sync"
++	"testing"
++
++	"github.com/VulpineOS/foxbridge/pkg/backend"
++)
++
++// newContextTestClient builds a Client without a transport so the context
++// event handlers can be exercised directly. Subscribe is a pure in-memory
++// registry append, so no BiDi session subscription is attempted.
++func newContextTestClient() (*Client, func(event string) []json.RawMessage) {
++	c := &Client{
++		pending:        make(map[int]chan *Message),
++		handlers:       make(map[string][]backend.EventHandler),
++		contextMap:     make(map[string]string),
++		realmMap:       make(map[string]string),
++		childContexts:  make(map[string]bool),
++		activeContexts: make(map[string]bool),
++	}
++	var mu sync.Mutex
++	captured := map[string][]json.RawMessage{}
++	record := func(event string) backend.EventHandler {
++		return func(_ string, params json.RawMessage) {
++			mu.Lock()
++			captured[event] = append(captured[event], params)
++			mu.Unlock()
++		}
++	}
++	c.Subscribe("Browser.attachedToTarget", record("Browser.attachedToTarget"))
++	c.Subscribe("Browser.detachedFromTarget", record("Browser.detachedFromTarget"))
++	return c, func(event string) []json.RawMessage {
++		mu.Lock()
++		defer mu.Unlock()
++		return append([]json.RawMessage(nil), captured[event]...)
++	}
++}
++
++func TestContextCreated_TopLevelBecomesTarget(t *testing.T) {
++	c, events := newContextTestClient()
++	c.onContextCreated(map[string]interface{}{
++		"context":     "ctx-top",
++		"userContext": "usr-1",
++		"url":         "https://example.com/",
++	})
++
++	got := events("Browser.attachedToTarget")
++	if len(got) != 1 {
++		t.Fatalf("want 1 attachedToTarget event, got %d", len(got))
++	}
++	var ev struct {
++		SessionID  string `json:"sessionId"`
++		TargetInfo struct {
++			TargetID string `json:"targetId"`
++			Type     string `json:"type"`
++		} `json:"targetInfo"`
++	}
++	if err := json.Unmarshal(got[0], &ev); err != nil {
++		t.Fatalf("unmarshal: %v", err)
++	}
++	if ev.TargetInfo.TargetID != "ctx-top" || ev.TargetInfo.Type != "page" {
++		t.Fatalf("unexpected targetInfo: %+v", ev.TargetInfo)
++	}
++	if _, ok := c.contextMap["ctx-top"]; !ok {
++		t.Fatal("contextMap missing top-level context")
++	}
++	if c.childContexts["ctx-top"] {
++		t.Fatal("top-level context must not be tracked as child")
++	}
++}
++
++func TestContextCreated_ChildNavigableIsNotATarget(t *testing.T) {
++	c, events := newContextTestClient()
++	c.onContextCreated(map[string]interface{}{
++		"context": "ctx-child",
++		"parent":  "ctx-top",
++		"url":     "https://widget.example/embed.html",
++	})
++
++	if got := events("Browser.attachedToTarget"); len(got) != 0 {
++		t.Fatalf("child navigable must not be announced as a target, got %d events", len(got))
++	}
++	// Realm/network events for the frame still resolve through contextMap.
++	if _, ok := c.contextMap["ctx-child"]; !ok {
++		t.Fatal("child context missing from contextMap")
++	}
++	if !c.childContexts["ctx-child"] {
++		t.Fatal("child context not tracked in childContexts")
++	}
++}
++
++func TestContextCreated_AbsentOrNullParentIsTopLevel(t *testing.T) {
++	cases := []map[string]interface{}{
++		{"context": "ctx-a"},                // parent omitted
++		{"context": "ctx-b", "parent": nil}, // JSON null
++		{"context": "ctx-c", "parent": ""},  // empty string
++	}
++	for _, params := range cases {
++		c, events := newContextTestClient()
++		c.onContextCreated(params)
++		if got := events("Browser.attachedToTarget"); len(got) != 1 {
++			t.Fatalf("params %v: want 1 attachedToTarget event, got %d", params, len(got))
++		}
++	}
++}
++
++func TestContextDestroyed_ChildNavigableEmitsNothing(t *testing.T) {
++	c, events := newContextTestClient()
++	c.onContextCreated(map[string]interface{}{"context": "ctx-child", "parent": "ctx-top"})
++	c.onContextDestroyed(map[string]interface{}{"context": "ctx-child"})
++
++	if got := events("Browser.detachedFromTarget"); len(got) != 0 {
++		t.Fatalf("destroy of unannounced child must emit nothing, got %d events", len(got))
++	}
++	if _, ok := c.contextMap["ctx-child"]; ok {
++		t.Fatal("contextMap not cleaned up")
++	}
++	if c.childContexts["ctx-child"] {
++		t.Fatal("childContexts not cleaned up")
++	}
++}
++
++func TestContextDestroyed_TopLevelEmitsDetached(t *testing.T) {
++	c, events := newContextTestClient()
++	c.onContextCreated(map[string]interface{}{"context": "ctx-top"})
++	c.onContextDestroyed(map[string]interface{}{"context": "ctx-top"})
++
++	got := events("Browser.detachedFromTarget")
++	if len(got) != 1 {
++		t.Fatalf("want 1 detachedFromTarget event, got %d", len(got))
++	}
++	var ev struct {
++		SessionID string `json:"sessionId"`
++		TargetID  string `json:"targetId"`
++	}
++	if err := json.Unmarshal(got[0], &ev); err != nil {
++		t.Fatalf("unmarshal: %v", err)
++	}
++	if ev.TargetID != "ctx-top" {
++		t.Fatalf("unexpected targetId: %q", ev.TargetID)
++	}
++	if _, ok := c.contextMap["ctx-top"]; ok {
++		t.Fatal("contextMap not cleaned up")
++	}
++}
+-- 
+2.56.1
+

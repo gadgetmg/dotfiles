@@ -1,0 +1,36 @@
+From 675230915e9b5601fe187490afdffdc23509fdb0 Mon Sep 17 00:00:00 2001
+From: Shantanu Goel <shantanu.goel@gmail.com>
+Date: Fri, 14 Aug 2026 19:56:33 +0530
+Subject: [PATCH 14/20] fix: bound browser shutdown
+
+---
+ pkg/firefox/process.go | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/pkg/firefox/process.go b/pkg/firefox/process.go
+index 1988d1c..0f9d9e6 100644
+--- a/pkg/firefox/process.go
++++ b/pkg/firefox/process.go
+@@ -175,7 +175,18 @@ func (p *Process) Stop() error {
+ 	defer p.mu.Unlock()
+ 
+ 	if p.client != nil {
+-		p.client.Call("", "Browser.close", nil)
++		// Juggler may terminate Firefox without replying to Browser.close. Do not
++		// leave a container supervisor blocked for the normal 30-second RPC timeout.
++		client := p.client
++		closeDone := make(chan struct{})
++		go func() {
++			_, _ = client.Call("", "Browser.close", nil)
++			close(closeDone)
++		}()
++		select {
++		case <-closeDone:
++		case <-time.After(2 * time.Second):
++		}
+ 		p.client.Close()
+ 		p.client = nil
+ 	}
+-- 
+2.56.1
+

@@ -1,0 +1,37 @@
+From d05f4d3a738add875ae0e965dfe1686a45744871 Mon Sep 17 00:00:00 2001
+From: foxbridge-merge <merge@local>
+Date: Thu, 17 Dec 2026 04:30:12 +0000
+Subject: [PATCH 15/20] feat: add SessionManager.SetFrameID accessor
+
+Plain frame-ID setter carried over from the (removed) per-connection
+isolation series. The frame-freshness fix and its tests call it; it is
+session state management, not isolation logic.
+---
+ pkg/cdp/session.go | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/pkg/cdp/session.go b/pkg/cdp/session.go
+index e34453d..a612986 100644
+--- a/pkg/cdp/session.go
++++ b/pkg/cdp/session.go
+@@ -91,6 +91,17 @@ func (sm *SessionManager) GetByFrameID(frameID string) (*SessionInfo, bool) {
+ 	return nil, false
+ }
+ 
++// SetFrameID updates the cached main frame ID for a session. Used by the
++// frame-freshness fix to keep the cached frame aligned with the live frame
++// across navigations (and to clear it when the frame detaches).
++func (sm *SessionManager) SetFrameID(sessionID, frameID string) {
++	sm.mu.Lock()
++	if info := sm.sessions[sessionID]; info != nil {
++		info.FrameID = frameID
++	}
++	sm.mu.Unlock()
++}
++
+ // All returns all sessions.
+ func (sm *SessionManager) All() []*SessionInfo {
+ 	sm.mu.RLock()
+-- 
+2.56.1
+

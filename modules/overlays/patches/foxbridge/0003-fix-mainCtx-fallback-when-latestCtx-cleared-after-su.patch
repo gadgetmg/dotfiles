@@ -1,0 +1,143 @@
+From 32e2a01e06d21cf1494fb2136f79c7c62438a5e6 Mon Sep 17 00:00:00 2001
+From: void0x14 <aulac785@gmail.com>
+Date: Fri, 29 May 2026 13:04:08 +0300
+Subject: [PATCH 03/20] fix: mainCtx fallback when latestCtx cleared after
+ subframe destruction
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+When a subframe's execution context is destroyed, latestCtx is cleared
+(fix #1). But Juggler requires executionContextId in Runtime.evaluate.
+Without a fallback, foxbridge sends undefined → Juggler rejects.
+
+Add mainCtx map that tracks the main frame's execution context per
+session. Unlike latestCtx, mainCtx is updated on every main frame
+context creation (surviving navigation) and only cleared on
+executionContextsCleared (full navigation reset).
+
+Fallback chain: latestCtx → mainCtx → empty (Juggler error)
+This ensures Runtime.evaluate always has a valid contextId.
+
+Also fix binary framing: Send() now uses TextMessage (opcode 0x01)
+for uncompressed CDP frames instead of always BinaryMessage (0x02).
+
+Fixes #1
+---
+ pkg/bridge/bridge.go  |  6 ++++++
+ pkg/bridge/events.go  | 19 +++++++++++++++++++
+ pkg/bridge/runtime.go | 23 +++++++++++++++++++++++
+ 3 files changed, 48 insertions(+)
+
+diff --git a/pkg/bridge/bridge.go b/pkg/bridge/bridge.go
+index d7aa6ad..702aa8f 100644
+--- a/pkg/bridge/bridge.go
++++ b/pkg/bridge/bridge.go
+@@ -29,6 +29,11 @@ type Bridge struct {
+ 	// latestCtx tracks the most recent Juggler execution context per session
+ 	latestCtxMu sync.RWMutex
+ 	latestCtx   map[string]string // jugglerSessionID → latest executionContextId
++	// mainCtx tracks the main frame's execution context per session.
++	// Unlike latestCtx, this survives subframe destruction — only cleared on navigation.
++	// Used as fallback when latestCtx is empty (subframe was destroyed).
++	mainCtxMu sync.RWMutex
++	mainCtx   map[string]string // jugglerSessionID → main frame executionContextId
+ 	// isolatedWorlds tracks isolated world names per CDP session for re-emission after navigation
+ 	isolatedWorldsMu sync.RWMutex
+ 	isolatedWorlds   map[string][]isolatedWorldInfo // cdpSessionID → list of isolated worlds
+@@ -89,6 +94,7 @@ func New(b backend.Backend, sessions *cdp.SessionManager, server *cdp.Server, is
+ 		ctxCounter:           100,
+ 		loaderMap:            make(map[string]string),
+ 		latestCtx:            make(map[string]string),
++		mainCtx:              make(map[string]string),
+ 		isolatedWorlds:       make(map[string][]isolatedWorldInfo),
+ 		nodeObjects:          make(map[int]string),
+ 		lastQuery:            make(map[string]string),
+diff --git a/pkg/bridge/events.go b/pkg/bridge/events.go
+index 2d283b8..3aa68ad 100644
+--- a/pkg/bridge/events.go
++++ b/pkg/bridge/events.go
+@@ -381,6 +381,11 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 			delete(b.latestCtx, jugglerSessionID)
+ 			b.latestCtxMu.Unlock()
+ 
++			// Clear mainCtx too — navigation creates entirely new contexts
++			b.mainCtxMu.Lock()
++			delete(b.mainCtx, jugglerSessionID)
++			b.mainCtxMu.Unlock()
++
+ 			b.emitEvent("Runtime.executionContextsCleared", map[string]interface{}{}, cdpSessionID)
+ 
+ 			// Mark for isolated world re-emission
+@@ -432,6 +437,20 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 		b.latestCtx[jugglerSessionID] = ev.ExecutionContextID
+ 		b.latestCtxMu.Unlock()
+ 
++		// Track the main frame context separately. This survives subframe destruction
++		// and is used as fallback when latestCtx is cleared.
++		// Only update for main frame contexts (matching session's FrameID).
++		b.mainCtxMu.Lock()
++		if info, ok := b.sessions.GetByJugglerSession(jugglerSessionID); ok {
++			if info.FrameID == "" || ev.AuxData.FrameID == info.FrameID {
++				b.mainCtx[jugglerSessionID] = ev.ExecutionContextID
++			}
++		} else {
++			// Session not yet registered — assume main frame
++			b.mainCtx[jugglerSessionID] = ev.ExecutionContextID
++		}
++		b.mainCtxMu.Unlock()
++
+ 		cdpFrameID := b.cdpFrameIDForJugglerSession(jugglerSessionID, ev.AuxData.FrameID)
+ 
+ 		b.emitEvent("Runtime.executionContextCreated", map[string]interface{}{
+diff --git a/pkg/bridge/runtime.go b/pkg/bridge/runtime.go
+index ca17fa7..4130ec6 100644
+--- a/pkg/bridge/runtime.go
++++ b/pkg/bridge/runtime.go
+@@ -32,6 +32,13 @@ func (b *Bridge) handleRuntime(conn *cdp.Connection, msg *cdp.Message) (json.Raw
+ 			latestCtx := b.latestCtx[jugglerSessionID]
+ 			b.latestCtxMu.RUnlock()
+ 
++			// Fall back to mainCtx if latestCtx is empty (e.g., subframe was destroyed)
++			if latestCtx == "" {
++				b.mainCtxMu.RLock()
++				latestCtx = b.mainCtx[jugglerSessionID]
++				b.mainCtxMu.RUnlock()
++			}
++
+ 			if frameID != "" && latestCtx != "" {
+ 				ctxID := b.nextCtxID()
+ 				b.ctxMapMu.Lock()
+@@ -85,6 +92,14 @@ func (b *Bridge) handleRuntime(conn *cdp.Connection, msg *cdp.Message) (json.Raw
+ 		latest := b.latestContextForSession(msg.SessionID)
+ 		if latest != "" {
+ 			execCtxID = latest
++		} else {
++			// Fall back to main frame context when latestCtx is cleared (subframe destruction)
++			jugglerSessionID := b.resolveSession(msg.SessionID)
++			b.mainCtxMu.RLock()
++			if main := b.mainCtx[jugglerSessionID]; main != "" {
++				execCtxID = main
++			}
++			b.mainCtxMu.RUnlock()
+ 		}
+ 
+ 		// If awaitPromise is requested, wrap the expression so the promise is resolved
+@@ -147,6 +162,14 @@ func (b *Bridge) handleRuntime(conn *cdp.Connection, msg *cdp.Message) (json.Raw
+ 			latest := b.latestContextForSession(msg.SessionID)
+ 			if latest != "" {
+ 				execCtxID = latest
++			} else {
++				// Fall back to main frame context when latestCtx is cleared
++				jugglerSessionID := b.resolveSession(msg.SessionID)
++				b.mainCtxMu.RLock()
++				if main := b.mainCtx[jugglerSessionID]; main != "" {
++					execCtxID = main
++				}
++				b.mainCtxMu.RUnlock()
+ 			}
+ 		}
+ 
+-- 
+2.56.1
+

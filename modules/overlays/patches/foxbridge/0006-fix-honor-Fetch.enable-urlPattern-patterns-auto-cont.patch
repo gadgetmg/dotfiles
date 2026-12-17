@@ -1,0 +1,149 @@
+From 549c17b499357f741b549f4efc14ce3cdeddde95 Mon Sep 17 00:00:00 2001
+From: Luis Gustavo Wacker <lgcwacker@gmail.com>
+Date: Wed, 12 Aug 2026 15:50:47 -0300
+Subject: [PATCH 06/20] fix: honor Fetch.enable urlPattern patterns
+ (auto-continue non-matching requests)
+
+---
+ pkg/bridge/bridge.go |  9 +++++++++
+ pkg/bridge/events.go | 27 +++++++++++++++++++++++++++
+ pkg/bridge/fetch.go  | 40 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 76 insertions(+)
+
+diff --git a/pkg/bridge/bridge.go b/pkg/bridge/bridge.go
+index 702aa8f..7a19cd6 100644
+--- a/pkg/bridge/bridge.go
++++ b/pkg/bridge/bridge.go
+@@ -60,6 +60,14 @@ type Bridge struct {
+ 	deterministicMu      sync.RWMutex
+ 	deterministicScript  string
+ 	deterministicApplied map[string]bool // cdpSessionID → script installed
++	// fetchPatterns holds the URL patterns requested via Fetch.enable per CDP
++	// session ("" = browser-level). Requests that do NOT match any pattern are
++	// auto-continued instead of paused — Chrome semantics. Without this,
++	// Fetch.enable(patterns=[...]) pauses EVERY request (foxbridge passed only
++	// {enabled:true} to Juggler), stalling navigation forever for clients like
++	// the Hermes dialog-bridge supervisor that scope interception to one URL.
++	fetchPatternsMu sync.RWMutex
++	fetchPatterns   map[string][]string // cdpSessionID → urlPattern globs
+ }
+ 
+ func (b *Bridge) cdpBrowserContextID(id string) string {
+@@ -104,6 +112,7 @@ func New(b backend.Backend, sessions *cdp.SessionManager, server *cdp.Server, is
+ 		pdfStreams:           make(map[string]string),
+ 		pendingContextClear:  make(map[string]bool),
+ 		deterministicApplied: make(map[string]bool),
++		fetchPatterns:        make(map[string][]string),
+ 	}
+ }
+ 
+diff --git a/pkg/bridge/events.go b/pkg/bridge/events.go
+index 5ebcc9c..11030aa 100644
+--- a/pkg/bridge/events.go
++++ b/pkg/bridge/events.go
+@@ -1002,6 +1002,33 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 			cdpFrameID = b.cdpFrameIDForSession(cdpSessionID, ev.FrameID)
+ 		}
+ 
++		// If Fetch.enable specified urlPatterns for this CDP session, only pause
++		// matching requests and auto-continue the rest (Chrome semantics).
++		// Without this, a client that scopes Fetch to a single URL would have
++		// every navigation request paused forever (no Fetch.continueRequest is
++		// ever sent for non-matching URLs), stalling Page.navigate indefinitely.
++		b.fetchPatternsMu.RLock()
++		patterns := b.fetchPatterns[cdpSessionID]
++		b.fetchPatternsMu.RUnlock()
++		if len(patterns) > 0 {
++			matched := false
++			for _, p := range patterns {
++				if globMatch(p, url) {
++					matched = true
++					break
++				}
++			}
++			if !matched {
++				log.Printf("[event] Browser.requestIntercepted auto-continued (no urlPattern match) requestId=%s url=%s cdpSession=%s", ev.RequestID, url, cdpSessionID)
++				if _, err := b.callJuggler("", "Browser.continueInterceptedRequest", map[string]interface{}{
++					"requestId": ev.RequestID,
++				}); err != nil {
++					log.Printf("events: failed to auto-continue intercepted request %s: %v", ev.RequestID, err)
++				}
++				return
++			}
++		}
++
+ 		log.Printf("[event] Browser.requestIntercepted → Fetch.requestPaused requestId=%s url=%s cdpSession=%s", ev.RequestID, url, cdpSessionID)
+ 
+ 		// Emit Network.requestWillBeSent BEFORE Fetch.requestPaused.
+diff --git a/pkg/bridge/fetch.go b/pkg/bridge/fetch.go
+index 4e3200a..11ea084 100644
+--- a/pkg/bridge/fetch.go
++++ b/pkg/bridge/fetch.go
+@@ -4,6 +4,8 @@ import (
+ 	"encoding/base64"
+ 	"encoding/json"
+ 	"fmt"
++	"regexp"
++	"strings"
+ 
+ 	"github.com/VulpineOS/foxbridge/pkg/cdp"
+ )
+@@ -19,6 +21,26 @@ func (b *Bridge) handleFetch(conn *cdp.Connection, msg *cdp.Message) (json.RawMe
+ 			json.Unmarshal(msg.Params, &params)
+ 		}
+ 
++		// Chrome semantics: remember the urlPatterns for this CDP session so the
++		// Browser.requestIntercepted handler can auto-continue requests that do not
++		// match any pattern instead of pausing every request.
++		var patterns []string
++		for _, p := range params.Patterns {
++			var entry struct {
++				URLPattern string `json:"urlPattern"`
++			}
++			json.Unmarshal(p, &entry)
++			if entry.URLPattern != "" {
++				patterns = append(patterns, entry.URLPattern)
++			}
++		}
++		if len(patterns) == 0 {
++			patterns = nil // no patterns = intercept everything (current behavior)
++		}
++		b.fetchPatternsMu.Lock()
++		b.fetchPatterns[msg.SessionID] = patterns
++		b.fetchPatternsMu.Unlock()
++
+ 		jugglerParams := map[string]interface{}{
+ 			"enabled": true,
+ 		}
+@@ -35,6 +57,10 @@ func (b *Bridge) handleFetch(conn *cdp.Connection, msg *cdp.Message) (json.RawMe
+ 		return json.RawMessage(`{}`), nil
+ 
+ 	case "Fetch.disable":
++		b.fetchPatternsMu.Lock()
++		delete(b.fetchPatterns, msg.SessionID)
++		b.fetchPatternsMu.Unlock()
++
+ 		jugglerParams := map[string]interface{}{
+ 			"enabled": false,
+ 		}
+@@ -351,3 +377,17 @@ func httpStatusText(code int) string {
+ 		return "OK"
+ 	}
+ }
++
++// globMatch reports whether url matches pattern, where '*' matches any
++// sequence of characters. Matching is case-insensitive and anchored to the
++// full URL, mirroring Chrome's Fetch.enable urlPattern semantics.
++func globMatch(pattern, url string) bool {
++	re := regexp.QuoteMeta(pattern)
++	re = strings.ReplaceAll(re, `\*`, ".*")
++	re = "^" + re + "$"
++	matched, err := regexp.MatchString("(?i)"+re, url)
++	if err != nil {
++		return false
++	}
++	return matched
++}
+-- 
+2.56.1
+

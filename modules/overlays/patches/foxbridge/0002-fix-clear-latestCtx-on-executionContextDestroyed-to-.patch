@@ -1,0 +1,96 @@
+From e50201a558505f04127f8fa2de944a231828f048 Mon Sep 17 00:00:00 2001
+From: void0x14 <aulac785@gmail.com>
+Date: Fri, 29 May 2026 03:02:45 +0300
+Subject: [PATCH 02/20] fix: clear latestCtx on executionContextDestroyed to
+ prevent stale context routing
+
+When a subframe's execution context is destroyed, latestCtx was not cleared.
+This caused Runtime.evaluate (without contextId) to keep routing to the
+destroyed context, producing persistent 'Failed to find execution context'
+errors that never recovered.
+
+Fix:
+- executionContextDestroyed: clear latestCtx if it matches the destroyed context
+- executionContextsCleared: clear latestCtx for the session (navigation case)
+- Add test assertion verifying latestCtx is cleared after context destruction
+---
+ pkg/bridge/events.go      | 17 ++++++++++++++++-
+ pkg/bridge/events_test.go | 13 +++++++++++++
+ 2 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/pkg/bridge/events.go b/pkg/bridge/events.go
+index 37fe3a1..2d283b8 100644
+--- a/pkg/bridge/events.go
++++ b/pkg/bridge/events.go
+@@ -367,7 +367,7 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 	})
+ 
+ 	// Runtime.executionContextsCleared → Runtime.executionContextsCleared
+-	// Also clear the ctxMap since all old context IDs are now stale
++	// Also clear the ctxMap and latestCtx since all old context IDs are now stale
+ 	b.backend.Subscribe("Runtime.executionContextsCleared", func(jugglerSessionID string, params json.RawMessage) {
+ 		cdpSessionID := b.resolveCDPSession(jugglerSessionID)
+ 		if cdpSessionID != "" {
+@@ -376,6 +376,11 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 			b.ctxMap = make(map[int]string)
+ 			b.ctxMapMu.Unlock()
+ 
++			// Clear latestCtx for this session to avoid stale context routing
++			b.latestCtxMu.Lock()
++			delete(b.latestCtx, jugglerSessionID)
++			b.latestCtxMu.Unlock()
++
+ 			b.emitEvent("Runtime.executionContextsCleared", map[string]interface{}{}, cdpSessionID)
+ 
+ 			// Mark for isolated world re-emission
+@@ -528,6 +533,16 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 				b.ctxMapMu.Unlock()
+ 			}
+ 
++			// Clear latestCtx if it points to the destroyed context.
++			// Without this, Runtime.evaluate without contextId would keep
++			// routing to a destroyed context, causing persistent
++			// "Failed to find execution context" errors.
++			b.latestCtxMu.Lock()
++			if b.latestCtx[jugglerSessionID] == ev.ExecutionContextID {
++				delete(b.latestCtx, jugglerSessionID)
++			}
++			b.latestCtxMu.Unlock()
++
+ 			b.emitEvent("Runtime.executionContextDestroyed", map[string]interface{}{
+ 				"executionContextId":       numericID,
+ 				"executionContextUniqueId": ev.ExecutionContextID,
+diff --git a/pkg/bridge/events_test.go b/pkg/bridge/events_test.go
+index 5fcccb9..7cbbcba 100644
+--- a/pkg/bridge/events_test.go
++++ b/pkg/bridge/events_test.go
+@@ -317,6 +317,11 @@ func TestSetupEventSubscriptions_ExecutionContextDestroyed(t *testing.T) {
+ 	b.ctxMap[150] = "jug-ctx-1"
+ 	b.ctxMapMu.Unlock()
+ 
++	// Pre-populate latestCtx to simulate a context that was once "latest"
++	b.latestCtxMu.Lock()
++	b.latestCtx["jug-s1"] = "jug-ctx-1"
++	b.latestCtxMu.Unlock()
++
+ 	mb.mu.Lock()
+ 	handlers := mb.handlers["Runtime.executionContextDestroyed"]
+ 	mb.mu.Unlock()
+@@ -335,6 +340,14 @@ func TestSetupEventSubscriptions_ExecutionContextDestroyed(t *testing.T) {
+ 	if exists {
+ 		t.Error("context mapping for 150 should have been removed")
+ 	}
++
++	// latestCtx should be cleared for the destroyed context
++	b.latestCtxMu.RLock()
++	latest := b.latestCtx["jug-s1"]
++	b.latestCtxMu.RUnlock()
++	if latest != "" {
++		t.Errorf("latestCtx for jug-s1 should be empty after context destruction, got %q", latest)
++	}
+ }
+ 
+ func TestSetupEventSubscriptions_AllEventsSubscribed(t *testing.T) {
+-- 
+2.56.1
+

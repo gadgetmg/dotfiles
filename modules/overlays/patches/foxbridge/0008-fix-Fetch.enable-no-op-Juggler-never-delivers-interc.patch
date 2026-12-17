@@ -1,0 +1,61 @@
+From e7d0a603c2d3c74dea6218255b7734b818a74a8f Mon Sep 17 00:00:00 2001
+From: Luis Gustavo Wacker <lgcwacker@gmail.com>
+Date: Wed, 12 Aug 2026 17:45:56 -0300
+Subject: [PATCH 08/20] =?UTF-8?q?fix:=20Fetch.enable=20no-op=20=E2=80=94?=
+ =?UTF-8?q?=20Juggler=20never=20delivers=20interception=20events?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Verified against Camoufox 135 (omni.ja): enabling Network.setRequestInterception pauses every request (channelIntercepted stores them in _interceptedRequests) but PageNetwork.Events.Request is never delivered to the PageHandler in the browser process — no Network.requestWillBeSent, no isIntercepted, nothing resumes the paused requests. Navigation stalls forever (Page.navigate returns navigationId, frameNavigated never arrives).
+
+Fetch.enable is now a no-op (patterns still remembered for a future Juggler fix): dialog interception is degraded, but pages load. This unblocks every CDP client that enables Fetch (e.g. Hermes dialog-bridge supervisor).
+---
+ pkg/bridge/fetch.go | 24 ++++++++++--------------
+ 1 file changed, 10 insertions(+), 14 deletions(-)
+
+diff --git a/pkg/bridge/fetch.go b/pkg/bridge/fetch.go
+index 3b51502..90caa0b 100644
+--- a/pkg/bridge/fetch.go
++++ b/pkg/bridge/fetch.go
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/base64"
+ 	"encoding/json"
+ 	"fmt"
++	"log"
+ 	"regexp"
+ 	"strings"
+ 
+@@ -68,20 +69,15 @@ func (b *Bridge) handleFetch(conn *cdp.Connection, msg *cdp.Message) (json.RawMe
+ 		}
+ 		b.fetchPatternsMu.Unlock()
+ 
+-		jugglerParams := map[string]interface{}{
+-			"enabled": true,
+-		}
+-
+-		// Use the PAGE-level Network.setRequestInterception: Juggler only
+-		// activates the per-page NetworkObserver (which emits the intercepted
+-		// request events) through this method on the page session.
+-		// Browser.setRequestInterception merely flips a browser-context flag
+-		// and never surfaces intercepted requests — using it stalls every
+-		// request with no events (verified against Camoufox 135 juggler).
+-		_, err := b.callJuggler(msg.SessionID, "Network.setRequestInterception", jugglerParams)
+-		if err != nil {
+-			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
+-		}
++		// NOTE: we do NOT call Network.setRequestInterception here. The
++		// Camoufox/Juggler NetworkObserver (content process) never delivers
++		// PageNetwork.Events.Request to the PageHandler (browser process) —
++		// verified: with interception enabled, requests are paused forever,
++		// no Network.requestWillBeSent is ever emitted, nothing resumes them.
++		// Treating Fetch.enable as a no-op keeps navigation flowing (dialog
++		// interception is degraded but pages load). Patterns are still
++		// remembered so a future Juggler fix can honor them.
++		log.Printf("[fetch] Fetch.enable NO-OP (Juggler never delivers interception events) cdpSession=%s", msg.SessionID)
+ 		return json.RawMessage(`{}`), nil
+ 
+ 	case "Fetch.disable":
+-- 
+2.56.1
+

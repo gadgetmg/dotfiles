@@ -1,0 +1,266 @@
+From e6bdfb89dbbb8fe4f9dff85e35d201f2be912dce Mon Sep 17 00:00:00 2001
+From: Shantanu Goel <shantanu.goel@gmail.com>
+Date: Sat, 15 Aug 2026 19:22:44 +0530
+Subject: [PATCH 17/20] fix: keep the cached main frame fresh
+
+A session learned its main frame once, at attach, from Page.frameAttached or
+Runtime.executionContextCreated auxData, and never refreshed it. When that
+frame was later replaced without a frameDetached, the cache went stale --
+and Juggler accepts a stale frameId on Page.navigate, returns a navigationId
+and then silently does nothing. Every later navigation became a no-op that
+looked like success: the page sat on its old URL while the caller saw a
+valid navigation id, which is what made this look like the browser wedging
+until restart.
+
+Refresh the cached frame from Page.navigationStarted and
+Page.navigationCommitted, which carry the frame a navigation is actually
+running in and fire on every navigation, so the cache cannot drift for more
+than one event. navigationStarted has no CDP equivalent and is not
+forwarded to clients; it is used here only as evidence of the live frame.
+Clear the cache on frameDetached as well, so a frame that does announce its
+departure is never addressed again.
+
+Frames seen with a parent are tracked so a navigation inside a subframe is
+not mistaken for a top-level one. This presumes any frame never seen with a
+parent is the main frame rather than maintaining a real frame tree; that is
+exact for pages we attach to before they load, and noted in the code for
+the case where it is not.
+---
+ pkg/bridge/bridge.go            | 62 ++++++++++++++++++++++++++
+ pkg/bridge/events.go            | 30 +++++++++++++
+ pkg/bridge/events_frame_test.go | 77 +++++++++++++++++++++++++++++++++
+ 3 files changed, 169 insertions(+)
+ create mode 100644 pkg/bridge/events_frame_test.go
+
+diff --git a/pkg/bridge/bridge.go b/pkg/bridge/bridge.go
+index 2f7abb2..2324230 100644
+--- a/pkg/bridge/bridge.go
++++ b/pkg/bridge/bridge.go
+@@ -34,6 +34,10 @@ type Bridge struct {
+ 	// Used as fallback when latestCtx is empty (subframe was destroyed).
+ 	mainCtxMu sync.RWMutex
+ 	mainCtx   map[string]string // jugglerSessionID → main frame executionContextId
++	// subFrames tracks frames known to have a parent, so a navigation inside one
++	// is never mistaken for the page's main frame. See refreshMainFrame.
++	subFramesMu sync.RWMutex
++	subFrames   map[string]map[string]bool // jugglerSessionID → set of child frameIDs
+ 	// isolatedWorlds tracks isolated world names per CDP session for re-emission after navigation
+ 	isolatedWorldsMu sync.RWMutex
+ 	isolatedWorlds   map[string][]isolatedWorldInfo // cdpSessionID → list of isolated worlds
+@@ -103,6 +107,7 @@ func New(b backend.Backend, sessions *cdp.SessionManager, server *cdp.Server, is
+ 		loaderMap:            make(map[string]string),
+ 		latestCtx:            make(map[string]string),
+ 		mainCtx:              make(map[string]string),
++		subFrames:            make(map[string]map[string]bool),
+ 		isolatedWorlds:       make(map[string][]isolatedWorldInfo),
+ 		nodeObjects:          make(map[int]string),
+ 		lastQuery:            make(map[string]string),
+@@ -296,3 +301,60 @@ func (b *Bridge) emitEvent(method string, params interface{}, sessionID string)
+ 		SessionID: sessionID,
+ 	})
+ }
++
++// noteSubFrame records that a frame has a parent, so refreshMainFrame will not
++// mistake a navigation inside it for a top-level one.
++func (b *Bridge) noteSubFrame(jugglerSessionID, frameID string) {
++	if jugglerSessionID == "" || frameID == "" {
++		return
++	}
++	b.subFramesMu.Lock()
++	defer b.subFramesMu.Unlock()
++	frames := b.subFrames[jugglerSessionID]
++	if frames == nil {
++		frames = make(map[string]bool)
++		b.subFrames[jugglerSessionID] = frames
++	}
++	frames[frameID] = true
++}
++
++func (b *Bridge) forgetSubFrame(jugglerSessionID, frameID string) {
++	b.subFramesMu.Lock()
++	defer b.subFramesMu.Unlock()
++	if frames := b.subFrames[jugglerSessionID]; frames != nil {
++		delete(frames, frameID)
++	}
++}
++
++func (b *Bridge) isSubFrame(jugglerSessionID, frameID string) bool {
++	b.subFramesMu.RLock()
++	defer b.subFramesMu.RUnlock()
++	return b.subFrames[jugglerSessionID][frameID]
++}
++
++// refreshMainFrame keeps a session's cached main frame current from an event
++// that carries a live frame ID.
++//
++// The main frame used to be learned once, at attach, from Page.frameAttached or
++// executionContextCreated auxData. If that frame was later replaced without a
++// frameDetached, the cache went stale — and Juggler accepts a stale frameId on
++// Page.navigate, returns a navigationId and then silently does nothing, so every
++// later navigation became a no-op that looked like success. Refreshing on each
++// top-level navigation means the cache cannot drift for more than one event.
++//
++// ponytail: presumes any frame not seen with a parent is the main frame, rather
++// than maintaining a real frame tree. That is exact for pages we attach to
++// before they load. Attaching to an already-loaded page whose subframe attach
++// events we missed could adopt a subframe; build the tree if that shows up.
++func (b *Bridge) refreshMainFrame(jugglerSessionID, frameID string) {
++	if jugglerSessionID == "" || frameID == "" || b.isSubFrame(jugglerSessionID, frameID) {
++		return
++	}
++	info, ok := b.sessions.GetByJugglerSession(jugglerSessionID)
++	if !ok || info.FrameID == frameID {
++		return
++	}
++	b.sessions.SetFrameID(info.SessionID, frameID)
++	log.Printf("[event] refreshed main frameID=%s for session %s (was %q)",
++		frameID, info.SessionID, info.FrameID)
++}
+diff --git a/pkg/bridge/events.go b/pkg/bridge/events.go
+index b315a7f..026d313 100644
+--- a/pkg/bridge/events.go
++++ b/pkg/bridge/events.go
+@@ -229,6 +229,20 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 		}
+ 	})
+ 
++	// Page.navigationStarted carries the frame a navigation is actually running
++	// in, on every navigation. Foxbridge does not surface it to CDP clients —
++	// Chrome has no equivalent — but it is the freshest evidence of which frame
++	// is live, so use it to keep the cached main frame from going stale.
++	b.backend.Subscribe("Page.navigationStarted", func(jugglerSessionID string, params json.RawMessage) {
++		var ev struct {
++			FrameID string `json:"frameId"`
++		}
++		if err := json.Unmarshal(params, &ev); err != nil {
++			return
++		}
++		b.refreshMainFrame(jugglerSessionID, ev.FrameID)
++	})
++
+ 	// Page.navigationCommitted → Page.frameNavigated (session-scoped)
+ 	b.backend.Subscribe("Page.navigationCommitted", func(jugglerSessionID string, params json.RawMessage) {
+ 		var ev struct {
+@@ -242,6 +256,8 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 			return
+ 		}
+ 
++		b.refreshMainFrame(jugglerSessionID, ev.FrameID)
++
+ 		cdpSessionID := b.resolveCDPSession(jugglerSessionID)
+ 		cdpFrameID := b.cdpFrameIDForJugglerSession(jugglerSessionID, ev.FrameID)
+ 
+@@ -606,6 +622,8 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 			if info, ok := b.sessions.GetByJugglerSession(jugglerSessionID); ok {
+ 				info.FrameID = ev.FrameID
+ 			}
++		} else if ev.ParentFrameID != "" {
++			b.noteSubFrame(jugglerSessionID, ev.FrameID)
+ 		}
+ 
+ 		cdpSessionID := b.resolveCDPSession(jugglerSessionID)
+@@ -628,6 +646,18 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 			return
+ 		}
+ 
++		// Forget the cached main frame once it goes away. Juggler accepts a stale
++		// frameId on Page.navigate, returns a navigationId and then silently does
++		// nothing, so holding on to a detached frame turns every later navigation
++		// into a no-op that looks like success. Clearing it lets the next
++		// frameAttached / executionContextCreated repopulate the live frame.
++		if info, ok := b.sessions.GetByJugglerSession(jugglerSessionID); ok &&
++			ev.FrameID != "" && info.FrameID == ev.FrameID {
++			b.sessions.SetFrameID(info.SessionID, "")
++			log.Printf("[event] cleared detached main frameID=%s for session %s", ev.FrameID, info.SessionID)
++		}
++		b.forgetSubFrame(jugglerSessionID, ev.FrameID)
++
+ 		cdpSessionID := b.resolveCDPSession(jugglerSessionID)
+ 		cdpFrameID := b.cdpFrameIDForJugglerSession(jugglerSessionID, ev.FrameID)
+ 
+diff --git a/pkg/bridge/events_frame_test.go b/pkg/bridge/events_frame_test.go
+new file mode 100644
+index 0000000..08b6bb3
+--- /dev/null
++++ b/pkg/bridge/events_frame_test.go
+@@ -0,0 +1,77 @@
++package bridge
++
++import (
++	"encoding/json"
++	"testing"
++
++	"github.com/VulpineOS/foxbridge/pkg/cdp"
++)
++
++func TestFrameDetachedClearsStaleMainFrame(t *testing.T) {
++	b, mb := newTestBridge()
++	b.SetupEventSubscriptions()
++	detach := mb.handlers["Page.frameDetached"]
++	if len(detach) == 0 {
++		t.Fatal("no Page.frameDetached subscriber registered")
++	}
++	b.sessions.Add(&cdp.SessionInfo{
++		SessionID:        "page-session-1",
++		JugglerSessionID: "juggler-1",
++		TargetID:         "page-1",
++		Type:             "page",
++		FrameID:          "mainframe-7",
++	})
++
++	// A subframe going away must not disturb the cached main frame.
++	detach[0]("juggler-1", json.RawMessage(`{"frameId":"subframe-9"}`))
++	if info, _ := b.sessions.Get("page-session-1"); info.FrameID != "mainframe-7" {
++		t.Fatalf("subframe detach cleared main frame: %q", info.FrameID)
++	}
++
++	// The main frame going away must clear it, so the next navigate re-learns
++	// a live frame instead of addressing a dead one.
++	detach[0]("juggler-1", json.RawMessage(`{"frameId":"mainframe-7"}`))
++	if info, _ := b.sessions.Get("page-session-1"); info.FrameID != "" {
++		t.Fatalf("main frame detach left stale frame: %q", info.FrameID)
++	}
++}
++
++func TestRefreshMainFrameTracksLiveFrame(t *testing.T) {
++	b, mb := newTestBridge()
++	b.SetupEventSubscriptions()
++	b.sessions.Add(&cdp.SessionInfo{
++		SessionID:        "page-session-1",
++		JugglerSessionID: "juggler-1",
++		TargetID:         "page-1",
++		Type:             "page",
++		FrameID:          "mainframe-1",
++	})
++	attach := mb.handlers["Page.frameAttached"]
++	started := mb.handlers["Page.navigationStarted"]
++	if len(attach) == 0 || len(started) == 0 {
++		t.Fatal("frame event subscribers not registered")
++	}
++	frameID := func() string {
++		info, _ := b.sessions.Get("page-session-1")
++		return info.FrameID
++	}
++
++	// A navigation inside a known subframe must not become the main frame.
++	attach[0]("juggler-1", json.RawMessage(`{"frameId":"sub-1","parentFrameId":"mainframe-1"}`))
++	started[0]("juggler-1", json.RawMessage(`{"frameId":"sub-1","navigationId":"nav-1"}`))
++	if got := frameID(); got != "mainframe-1" {
++		t.Fatalf("subframe navigation hijacked the main frame: %q", got)
++	}
++
++	// A top-level navigation in a replacement frame refreshes the stale cache.
++	started[0]("juggler-1", json.RawMessage(`{"frameId":"mainframe-2","navigationId":"nav-2"}`))
++	if got := frameID(); got != "mainframe-2" {
++		t.Fatalf("main frame not refreshed: %q, want mainframe-2", got)
++	}
++
++	// Once a subframe detaches its ID is no longer reserved.
++	b.forgetSubFrame("juggler-1", "sub-1")
++	if b.isSubFrame("juggler-1", "sub-1") {
++		t.Fatal("detached subframe still tracked")
++	}
++}
+-- 
+2.56.1
+

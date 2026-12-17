@@ -1,0 +1,86 @@
+From d118cc02e09e84454e79dff85a2c6f199e6c1fe7 Mon Sep 17 00:00:00 2001
+From: void0x14 <aulac785@gmail.com>
+Date: Fri, 29 May 2026 17:46:50 +0300
+Subject: [PATCH 05/20] fix: parse Juggler headers as [{name,value}] array
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Juggler sends headers as [{name:"Host",value:"github.com"}] but the
+Network.requestWillBeSent handler expected map[string]string. This caused
+json.Unmarshal to silently fail, preventing Fetch.requestPaused from
+ever being emitted to CDP clients.
+
+Parse headers as []struct{Name,Value string} and convert to map.
+
+SOURCE: Juggler NetworkObserver.js — _sendOnRequest sends headers array
+SOURCE: Juggler Protocol.js — Network.requestWillBeSent type definitions
+---
+ pkg/bridge/events.go | 48 ++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 37 insertions(+), 11 deletions(-)
+
+diff --git a/pkg/bridge/events.go b/pkg/bridge/events.go
+index 3aa68ad..5ebcc9c 100644
+--- a/pkg/bridge/events.go
++++ b/pkg/bridge/events.go
+@@ -683,20 +683,46 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 		}, cdpSessionID)
+ 	})
+ 
+-	// Network.requestWillBeSent → Network.requestWillBeSent
++	// Network.requestWillBeSent → Network.requestWillBeSent (and Fetch.requestPaused if intercepted)
++	// SOURCE: Juggler NetworkObserver.js — _sendOnRequest sends headers as [{name, value}] array
+ 	b.backend.Subscribe("Network.requestWillBeSent", func(jugglerSessionID string, params json.RawMessage) {
+-		var ev struct {
+-			RequestID    string            `json:"requestId"`
+-			FrameID      string            `json:"frameId"`
+-			URL          string            `json:"url"`
+-			Method       string            `json:"method"`
+-			Headers      map[string]string `json:"headers"`
+-			IsNavigation bool              `json:"isNavigationRequest"`
+-			RedirectURL  string            `json:"redirectedFrom"`
+-		}
+-		if err := json.Unmarshal(params, &ev); err != nil {
++		// Juggler sends headers as [{name:"Host",value:"github.com"}], not as a map.
++		// Unmarshal into raw struct first, then convert headers to map.
++		var raw struct {
++			RequestID     string                `json:"requestId"`
++			FrameID       string                `json:"frameId"`
++			URL           string                `json:"url"`
++			Method        string                `json:"method"`
++			Headers       []struct{ Name string; Value string } `json:"headers"`
++			IsNavigation  bool                  `json:"isNavigationRequest"`
++			RedirectURL   string                `json:"redirectedFrom"`
++			IsIntercepted bool                  `json:"isIntercepted"`
++		}
++		if err := json.Unmarshal(params, &raw); err != nil {
+ 			return
+ 		}
++		ev := struct {
++			RequestID     string
++			FrameID       string
++			URL           string
++			Method        string
++			Headers       map[string]string
++			IsNavigation  bool
++			RedirectURL   string
++			IsIntercepted bool
++		}{
++			RequestID:     raw.RequestID,
++			FrameID:       raw.FrameID,
++			URL:           raw.URL,
++			Method:        raw.Method,
++			IsNavigation:  raw.IsNavigation,
++			RedirectURL:   raw.RedirectURL,
++			IsIntercepted: raw.IsIntercepted,
++			Headers:       make(map[string]string, len(raw.Headers)),
++		}
++		for _, h := range raw.Headers {
++			ev.Headers[h.Name] = h.Value
++		}
+ 
+ 		cdpSessionID := b.resolveCDPSession(jugglerSessionID)
+ 		cdpFrameID := b.cdpFrameIDForJugglerSession(jugglerSessionID, ev.FrameID)
+-- 
+2.56.1
+

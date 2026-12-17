@@ -1,0 +1,147 @@
+From e44c51ec6ff59fd12946d4411b845cb46f50f8e5 Mon Sep 17 00:00:00 2001
+From: foxbridge-merge <merge@local>
+Date: Wed, 16 Dec 2026 21:23:33 +0000
+Subject: [PATCH 09/20] test: align interception tests with Juggler Network.*
+ protocol fixes
+
+The fetch/events tests asserted pre-fix behavior that the applied Juggler
+fixes (lgwacker 57ebbbc/a41f9e6) intentionally changed:
+- Fetch.enable is a no-op for Juggler (NetworkObserver never delivers
+  interception events, so setRequestInterception would stall navigation);
+  tests now assert zero Juggler calls.
+- Interception uses Network.* Juggler domain names (resumeIntercepted /
+  fulfillIntercepted / abortInterceptedRequest), not Browser.*.
+- Fetch.disable no longer attaches browserContextId.
+- Browser.requestIntercepted subscription removed (no such Juggler event);
+  dropped from the all-events-subscribed expectation.
+
+These updates were missing because the forks that fixed the code (void0x14,
+CamoStack) also updated the tests, but those commits were skipped as
+contradictory to the verified no-op fix. Authored during merge resolution.
+---
+ pkg/bridge/events_test.go |  1 -
+ pkg/bridge/fetch_test.go  | 54 +++++++++++++++++----------------------
+ 2 files changed, 24 insertions(+), 31 deletions(-)
+
+diff --git a/pkg/bridge/events_test.go b/pkg/bridge/events_test.go
+index 7cbbcba..1bc2dfa 100644
+--- a/pkg/bridge/events_test.go
++++ b/pkg/bridge/events_test.go
+@@ -371,7 +371,6 @@ func TestSetupEventSubscriptions_AllEventsSubscribed(t *testing.T) {
+ 		"Network.responseReceived",
+ 		"Network.requestFinished",
+ 		"Network.requestFailed",
+-		"Browser.requestIntercepted",
+ 		"Page.webSocketCreated",
+ 		"Page.webSocketOpened",
+ 		"Page.webSocketClosed",
+diff --git a/pkg/bridge/fetch_test.go b/pkg/bridge/fetch_test.go
+index 5a46cf2..ea332c3 100644
+--- a/pkg/bridge/fetch_test.go
++++ b/pkg/bridge/fetch_test.go
+@@ -25,18 +25,11 @@ func TestFetchEnable(t *testing.T) {
+ 		t.Errorf("result = %s, want {}", string(result))
+ 	}
+ 
+-	last, err := mb.LastCall()
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	if last.Method != "Browser.setRequestInterception" {
+-		t.Errorf("method = %q, want Browser.setRequestInterception", last.Method)
+-	}
+-
+-	var params map[string]interface{}
+-	json.Unmarshal(last.Params, &params)
+-	if params["enabled"] != true {
+-		t.Errorf("enabled = %v, want true", params["enabled"])
++	// Fetch.enable is a deliberate no-op for Juggler: the NetworkObserver never
++	// delivers interception events, so calling setRequestInterception would pause
++	// every request forever. Patterns are recorded, but no Juggler call is made.
++	if n := mb.CallCount(); n != 0 {
++		t.Errorf("Fetch.enable should be a no-op (0 Juggler calls), got %d", n)
+ 	}
+ }
+ 
+@@ -59,11 +52,9 @@ func TestFetchEnableWithSession(t *testing.T) {
+ 		t.Fatalf("unexpected error: %s", cdpErr.Message)
+ 	}
+ 
+-	last, _ := mb.LastCall()
+-	var params map[string]interface{}
+-	json.Unmarshal(last.Params, &params)
+-	if params["browserContextId"] != "ctx-1" {
+-		t.Errorf("browserContextId = %v, want ctx-1", params["browserContextId"])
++	// Fetch.enable is a no-op for Juggler: no call is made, so no browserContextId.
++	if n := mb.CallCount(); n != 0 {
++		t.Errorf("Fetch.enable should be a no-op (0 Juggler calls), got %d", n)
+ 	}
+ }
+ 
+@@ -84,8 +75,8 @@ func TestFetchDisable(t *testing.T) {
+ 	}
+ 
+ 	last, _ := mb.LastCall()
+-	if last.Method != "Browser.setRequestInterception" {
+-		t.Errorf("method = %q, want Browser.setRequestInterception", last.Method)
++	if last.Method != "Network.setRequestInterception" {
++		t.Errorf("method = %q, want Network.setRequestInterception", last.Method)
+ 	}
+ 
+ 	var params map[string]interface{}
+@@ -114,11 +105,14 @@ func TestFetchDisableWithSession(t *testing.T) {
+ 		t.Fatalf("unexpected error: %s", cdpErr.Message)
+ 	}
+ 
+-	last, _ := mb.LastCall()
+-	var params map[string]interface{}
+-	json.Unmarshal(last.Params, &params)
+-	if params["browserContextId"] != "ctx-2" {
+-		t.Errorf("browserContextId = %v, want ctx-2", params["browserContextId"])
++	// Fetch.disable no longer attaches browserContextId; it toggles interception
++	// via the Network.* Juggler domain.
++	last, err := mb.LastCall()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if last.Method != "Network.setRequestInterception" {
++		t.Errorf("method = %q, want Network.setRequestInterception", last.Method)
+ 	}
+ }
+ 
+@@ -146,8 +140,8 @@ func TestFetchContinueRequest_HeaderConversion(t *testing.T) {
+ 	}
+ 
+ 	last, _ := mb.LastCall()
+-	if last.Method != "Browser.continueInterceptedRequest" {
+-		t.Errorf("method = %q, want Browser.continueInterceptedRequest", last.Method)
++	if last.Method != "Network.resumeInterceptedRequest" {
++		t.Errorf("method = %q, want Network.resumeInterceptedRequest", last.Method)
+ 	}
+ 
+ 	var params map[string]interface{}
+@@ -276,8 +270,8 @@ func TestFetchFulfillRequest(t *testing.T) {
+ 	}
+ 
+ 	last, _ := mb.LastCall()
+-	if last.Method != "Browser.fulfillInterceptedRequest" {
+-		t.Errorf("method = %q, want Browser.fulfillInterceptedRequest", last.Method)
++	if last.Method != "Network.fulfillInterceptedRequest" {
++		t.Errorf("method = %q, want Network.fulfillInterceptedRequest", last.Method)
+ 	}
+ 
+ 	var params map[string]interface{}
+@@ -413,8 +407,8 @@ func TestFetchFailRequest_AllErrorReasons(t *testing.T) {
+ 			}
+ 
+ 			last, _ := mb.LastCall()
+-			if last.Method != "Browser.abortInterceptedRequest" {
+-				t.Errorf("method = %q, want Browser.abortInterceptedRequest", last.Method)
++			if last.Method != "Network.abortInterceptedRequest" {
++				t.Errorf("method = %q, want Network.abortInterceptedRequest", last.Method)
+ 			}
+ 
+ 			var p map[string]interface{}
+-- 
+2.56.1
+

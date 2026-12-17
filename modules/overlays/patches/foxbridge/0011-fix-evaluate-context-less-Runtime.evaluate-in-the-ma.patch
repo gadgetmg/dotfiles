@@ -1,0 +1,46 @@
+From 1d42b36936f98876f2351460c33fb6c23d310f94 Mon Sep 17 00:00:00 2001
+From: Luis Gustavo Wacker <lgcwacker@gmail.com>
+Date: Thu, 13 Aug 2026 15:35:04 -0300
+Subject: [PATCH 11/20] fix: evaluate context-less Runtime.evaluate in the main
+ frame
+
+foxbridge resolved context-less Runtime.evaluate to the LAST-created
+execution context. On ad-heavy pages (OLX, Reddit) iframes load after
+the main frame, so 'last' = an ad iframe: clients that read
+location/document without a contextId got ad URLs and
+'-32000 Failed to find execution context with id = id-N' errors after
+navigation destroyed the cached frame.
+
+Track the main-frame execution context per Juggler session
+(AuxData.FrameID prefix 'mainframe') and prefer it for context-less
+evaluates, falling back to 'latest' only until the main-frame context
+is known. Matches Chrome semantics.
+---
+ pkg/bridge/bridge.go | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/pkg/bridge/bridge.go b/pkg/bridge/bridge.go
+index 7a19cd6..2f7abb2 100644
+--- a/pkg/bridge/bridge.go
++++ b/pkg/bridge/bridge.go
+@@ -215,8 +215,17 @@ type isolatedWorldInfo struct {
+ }
+ 
+ // latestContextForSession returns the most recent Juggler execution context for a CDP session.
++// Chrome-compatible semantics: when the client evaluates without an explicit
++// contextId, use the MAIN-FRAME context (falling back to the latest one), so
++// ad/embed iframes created after page load never hijack context-less evaluates.
+ func (b *Bridge) latestContextForSession(cdpSessionID string) string {
+ 	jugglerSessionID := b.resolveSession(cdpSessionID)
++	b.mainCtxMu.RLock()
++	main := b.mainCtx[jugglerSessionID]
++	b.mainCtxMu.RUnlock()
++	if main != "" {
++		return main
++	}
+ 	b.latestCtxMu.RLock()
+ 	defer b.latestCtxMu.RUnlock()
+ 	return b.latestCtx[jugglerSessionID]
+-- 
+2.56.1
+

@@ -1,0 +1,52 @@
+From cbdd4b7dffae68ce7dd318c56d27c136f56a25f5 Mon Sep 17 00:00:00 2001
+From: void0x14 <aulac785@gmail.com>
+Date: Fri, 29 May 2026 13:20:55 +0300
+Subject: [PATCH 04/20] fix: normalizeRuntimeResult infers type from JSON value
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Instead of hardcoding type="undefined" when Juggler omits the type
+field, infer the actual type from the JSON value:
+- String value → type="string"
+- Boolean value → type="boolean"
+- Number value → type="number"
+
+This fixes "Runtime.evaluate expected string, got type=undefined"
+errors in CDP clients that check the type field.
+
+SOURCE: Chrome DevTools Protocol — Runtime.evaluate returns {result:{type,value}}
+---
+ pkg/bridge/runtime.go | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/pkg/bridge/runtime.go b/pkg/bridge/runtime.go
+index 4130ec6..007ade6 100644
+--- a/pkg/bridge/runtime.go
++++ b/pkg/bridge/runtime.go
+@@ -555,7 +555,21 @@ func normalizeRuntimeResult(result json.RawMessage) json.RawMessage {
+ 	if _, ok := object["type"]; ok {
+ 		return result
+ 	}
+-	object["type"] = json.RawMessage(`"undefined"`)
++	// Infer type from the actual JSON value instead of hardcoding "undefined".
++	// Juggler omits the type field — we must provide it for CDP clients that check.
++	// SOURCE: Chrome DevTools Protocol — Runtime.evaluate returns {result:{type,value}}
++	inferredType := `"undefined"`
++	if rawVal, ok := object["value"]; ok && string(rawVal) != "null" {
++		valStr := string(rawVal)
++		if len(valStr) > 0 && valStr[0] == '"' {
++			inferredType = `"string"`
++		} else if valStr == "true" || valStr == "false" {
++			inferredType = `"boolean"`
++		} else if valStr[0] >= '0' && valStr[0] <= '9' || valStr[0] == '-' {
++			inferredType = `"number"`
++		}
++	}
++	object["type"] = json.RawMessage(inferredType)
+ 	normalized, err := json.Marshal(object)
+ 	if err != nil {
+ 		return result
+-- 
+2.56.1
+

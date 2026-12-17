@@ -1,0 +1,41 @@
+From da55a30dfe999e8e788f5730ca1abce1cd72d0bf Mon Sep 17 00:00:00 2001
+From: Shantanu Goel <shantanu.goel@gmail.com>
+Date: Fri, 14 Aug 2026 19:56:33 +0530
+Subject: [PATCH 13/20] fix: expose flat page targets
+
+---
+ pkg/bridge/events.go | 1 -
+ pkg/bridge/target.go | 5 +++++
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/pkg/bridge/events.go b/pkg/bridge/events.go
+index 0f6289e..b315a7f 100644
+--- a/pkg/bridge/events.go
++++ b/pkg/bridge/events.go
+@@ -995,7 +995,6 @@ func (b *Bridge) emitTabAttach(pair *targetPair) {
+ }
+ 
+ func (b *Bridge) emitAutoAttachPair(pair *targetPair) {
+-	b.emitTabAttach(pair)
+ 	b.emitPageAttachOnSession(pair, "")
+ }
+ 
+diff --git a/pkg/bridge/target.go b/pkg/bridge/target.go
+index 88852b4..8ef5370 100644
+--- a/pkg/bridge/target.go
++++ b/pkg/bridge/target.go
+@@ -15,6 +15,11 @@ func (b *Bridge) handleTarget(conn *cdp.Connection, msg *cdp.Message) (json.RawM
+ 	case "Target.setDiscoverTargets":
+ 		// Emit targetCreated for all known targets (both tabs and pages).
+ 		for _, info := range b.sessions.All() {
++			// Flat CDP clients consume page targets directly. Advertising the
++			// synthetic tab as well makes them wait for a redundant child attach.
++			if info.Type == "tab" {
++				continue
++			}
+ 			url := info.URL
+ 			if url == "" && info.Type == "page" {
+ 				url = "about:blank"
+-- 
+2.56.1
+

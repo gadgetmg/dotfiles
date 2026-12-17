@@ -1,0 +1,3333 @@
+From 647153b88ec35ba7a27431b7f0c3e5815174a1a8 Mon Sep 17 00:00:00 2001
+From: Abdo <abdoosh100@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 18:47:07 +0200
+Subject: [PATCH 18/20] feat: agent-browser 0.45 parity over Firefox BiDi
+
+Adds the CDP/BiDi surface agent-browser 0.45 needs when attached to Camoufox: primitive callFunction args, DOM.getNodeForLocation, backendNodeId-aware box/queries, focus/lifecycle emulation, request identity + Fetch classification + mimeType from Content-Type, GET response bodies for flow capture, both header shapes, and wheel input sources. Includes screencast/tracing/viewport patches carried in the local fork and unit tests.
+---
+ cmd/foxbridge/main.go                  |   73 +-
+ pkg/backend/bidi/ax_firefox.go         |  329 ++++++
+ pkg/backend/bidi/chrome_text.go        |   54 +
+ pkg/backend/bidi/chrome_text_helper.js |   94 ++
+ pkg/backend/bidi/client.go             | 1327 +++++++++++++++++++++++-
+ pkg/backend/bidi/headers_test.go       |   33 +
+ pkg/backend/bidi/messages.go           |   65 +-
+ pkg/backend/bidi/transport.go          |   13 +-
+ pkg/bridge/accessibility.go            |    9 +
+ pkg/bridge/bridge.go                   |   34 +-
+ pkg/bridge/dom.go                      |  143 ++-
+ pkg/bridge/emulation.go                |   15 +-
+ pkg/bridge/emulation_test.go           |    7 +-
+ pkg/bridge/events.go                   |   37 +-
+ pkg/bridge/events_test.go              |    6 +-
+ pkg/bridge/input.go                    |   15 +-
+ pkg/bridge/network.go                  |   36 +-
+ pkg/bridge/network_test.go             |   39 +-
+ pkg/bridge/page.go                     |   34 +
+ pkg/bridge/runtime.go                  |   28 +
+ pkg/bridge/stub.go                     |   14 +
+ pkg/bridge/tracing.go                  |   40 +
+ pkg/firefox/process.go                 |   93 +-
+ 23 files changed, 2450 insertions(+), 88 deletions(-)
+ create mode 100644 pkg/backend/bidi/ax_firefox.go
+ create mode 100644 pkg/backend/bidi/chrome_text.go
+ create mode 100644 pkg/backend/bidi/chrome_text_helper.js
+ create mode 100644 pkg/backend/bidi/headers_test.go
+ create mode 100644 pkg/bridge/tracing.go
+
+diff --git a/cmd/foxbridge/main.go b/cmd/foxbridge/main.go
+index 12006e1..d167c28 100644
+--- a/cmd/foxbridge/main.go
++++ b/cmd/foxbridge/main.go
+@@ -37,12 +37,26 @@ func main() {
+ 	backendMode := flag.String("backend", "juggler", "Backend protocol: juggler or bidi")
+ 	bidiURL := flag.String("bidi-url", "", "BiDi WebSocket URL (for --backend bidi without launching Firefox)")
+ 	bidiPort := flag.Int("bidi-port", 9223, "Port for BiDi WebSocket when auto-launching Firefox")
++	// Camoufox can take well over 15s to open its BiDi port on a cold profile
++	// (profile creation, first-run setup, font cache). The old hardcoded 15s
++	// wait was the single most common "foxbridge failed to start" cause.
++	bidiTimeout := flag.Int("bidi-timeout", 120, "Seconds to wait for the BiDi port to become available")
++	verbose := flag.Bool("verbose", false, "Log every CDP request method and its result")
+ 	deterministicTime := flag.Int64("deterministic-time", 0, "Base epoch in milliseconds for deterministic Date.now/performance.now injection")
+ 	deterministicSeed := flag.Uint("deterministic-seed", 0, "Seed for deterministic Math.random/crypto.getRandomValues injection")
++	// Identity overrides from camofox-agent.json. Without these, Firefox
++	// inherits the host's locale and timezone (Egypt/Alexandria here), which
++	// makes sites serve Arabic content and breaks scrapers expecting English.
++	locale := flag.String("locale", "", "BCP-47 locale to emulate (e.g. en-US)")
++	timezone := flag.String("timezone", "", "IANA timezone to emulate (e.g. America/New_York)")
+ 	flag.Parse()
+ 
+ 	var be backendpkg.Backend
+ 	var proc *firefox.Process
++	// bidiClient is kept in scope so the shutdown path can (a) detect that
++	// the browser is really gone and (b) ask the browser to close instead
++	// of leaving an orphan Firefox behind.
++	var bidiClient *bidi.Client
+ 
+ 	switch *backendMode {
+ 	case "juggler":
+@@ -90,10 +104,17 @@ func main() {
+ 			// Wait for the BiDi WebSocket port to become available.
+ 			addr := fmt.Sprintf("127.0.0.1:%d", *bidiPort)
+ 			log.Printf("firefox started (PID %d), waiting for BiDi on %s...", proc.PID(), addr)
+-			if err := waitForPort(addr, 15*time.Second); err != nil {
++			if err := waitForPort(addr, time.Duration(*bidiTimeout)*time.Second); err != nil {
+ 				log.Fatalf("BiDi port never became available: %v", err)
+ 			}
+ 
++			// Now that the browser is listening, resolve the PID of the
++			// process that really owns it. On Windows the process we spawned
++			// is only a launcher stub that has already exited.
++			if pid := proc.ResolveBrowserPID(); pid > 0 {
++				log.Printf("browser process is PID %d", pid)
++			}
++
+ 			// Get BiDi URL (auto-discovered from Firefox stderr, or fallback)
+ 			wsURL := proc.BiDiURL()
+ 			transport, err := bidi.Dial(wsURL)
+@@ -103,6 +124,7 @@ func main() {
+ 			client := bidi.NewClient(transport)
+ 			defer client.Close()
+ 			be = client
++			bidiClient = client
+ 			log.Printf("connected to auto-discovered BiDi endpoint: %s", wsURL)
+ 		}
+ 
+@@ -116,6 +138,9 @@ func main() {
+ 
+ 	var b *bridge.Bridge
+ 	server := cdp.NewServer(*port, func(conn *cdp.Connection, msg *cdp.Message) {
++		if *verbose {
++			log.Printf("[cdp] id=%d method=%s session=%s", msg.ID, msg.Method, msg.SessionID)
++		}
+ 		b.HandleMessage(conn, msg)
+ 	}, sessions)
+ 	server.SetHost(*host)
+@@ -150,6 +175,25 @@ func main() {
+ 		log.Fatalf("failed to enable Browser domain: %v", err)
+ 	}
+ 
++	// Apply the identity overrides AFTER Browser.enable: that call creates the
++	// BiDi session, and emulation commands fail with "session does not exist"
++	// if sent before it.
++	if *locale != "" || *timezone != "" {
++		identity := map[string]interface{}{}
++		if *locale != "" {
++			identity["locale"] = *locale
++		}
++		if *timezone != "" {
++			identity["timezone"] = *timezone
++		}
++		identityRaw, _ := json.Marshal(identity)
++		if _, err := be.Call("", "Browser.setIdentityOverrides", identityRaw); err != nil {
++			log.Printf("could not apply identity overrides: %v", err)
++		} else {
++			log.Printf("identity: locale=%q timezone=%q", *locale, *timezone)
++		}
++	}
++
+ 	// Start server in background.
+ 	go func() {
+ 		if err := server.Start(); err != nil {
+@@ -172,8 +216,22 @@ func main() {
+ 	sig := make(chan os.Signal, 1)
+ 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+ 
++	// The shutdown trigger must reflect the *browser*, not the process we
++	// happened to spawn.
++	//
++	// On Windows the Firefox/Camoufox binary is a launcher stub: it
++	// re-executes the real browser as a child process and then exits
++	// immediately. Waiting on that stub would tear the bridge down while
++	// the browser is still running and perfectly usable. The BiDi socket
++	// closing is the only reliable "the browser is gone" signal, so in BiDi
++	// mode we watch the transport instead of the process.
+ 	done := make(chan struct{})
+-	if proc != nil {
++	if bidiClient != nil {
++		go func() {
++			<-bidiClient.Done()
++			close(done)
++		}()
++	} else if proc != nil {
+ 		go func() {
+ 			proc.Wait()
+ 			close(done)
+@@ -186,6 +244,17 @@ func main() {
+ 	case <-done:
+ 		log.Println("firefox exited")
+ 	}
++
++	// Ask the browser to close itself so no orphan Firefox is left behind.
++	// On Windows the spawned stub is already gone, so killing it would not
++	// close the real browser.
++	if bidiClient != nil {
++		if _, err := be.Call("", "Browser.close", nil); err != nil {
++			log.Printf("browser close failed: %v", err)
++		}
++		// Give the browser a moment to exit on its own.
++		time.Sleep(500 * time.Millisecond)
++	}
+ }
+ 
+ // waitForPort polls a TCP address until it accepts connections or the timeout expires.
+diff --git a/pkg/backend/bidi/ax_firefox.go b/pkg/backend/bidi/ax_firefox.go
+new file mode 100644
+index 0000000..be4a4ff
+--- /dev/null
++++ b/pkg/backend/bidi/ax_firefox.go
+@@ -0,0 +1,329 @@
++package bidi
++
++// firefoxAXScript builds a Juggler-shaped accessibility tree from the DOM.
++//
++// WebDriver BiDi has no native "get full accessibility tree" command, so the
++// tree is derived in content JS. The earlier implementation relied on
++// `computedRole` / `computedName`, which are Chrome-only Accessibility Object
++// Model properties: in Firefox they are undefined, so every node came back
++// with an empty role and name and agent-browser's snapshot rendered as
++// "(empty page)".
++//
++// This script derives role and accessible name from the DOM instead, and
++// mirrors Chromium's AX semantics closely enough that agent-browser's snapshot
++// output matches its Chrome output node for node:
++//
++//   - roles that take their name from their content (heading, button, link,
++//     option, ...) get that name and do NOT emit a separate StaticText child
++//   - <label> is exposed as Chromium's "LabelText" role
++//   - <select> is a "combobox" whose value is the selected option's label and
++//     whose options live under a "MenuListPopup" node
++//   - text content is not cached in a plain object: using an element as an
++//     object key stringifies it, so every element of the same type collided
++//     on one cache entry and every label ended up with the first label's text
++//
++// The returned shape is Juggler's:
++//
++//	{"tree": {"role": "...", "name": "...", "children": [...]}}
++//
++// Extra keys (focusable, level, checked, selected, expanded, value,
++// description) are copied into the CDP node's "properties" by the bridge's
++// AX adapter.
++const firefoxAXScript = `function(){
++	var MAX_NODES = 6000;
++	var count = 0;
++
++	// Per-document registry that maps the DOM node ids handed out below
++	// back to the live elements, so a client can resolve an element ref.
++	if (!window.__abAxRegistry) {
++		window.__abAxRegistry = { next: 1, nodes: {} };
++	}
++	var REG = window.__abAxRegistry;
++
++	var SKIP_TAGS = {SCRIPT:1,STYLE:1,NOSCRIPT:1,TEMPLATE:1,HEAD:1,META:1,LINK:1,TITLE:1,BASE:1};
++
++	// Roles whose accessible name comes from their text content.
++	var NAME_FROM_CONTENT = {
++		heading:1, button:1, link:1, option:1, menuitem:1, menuitemcheckbox:1,
++		menuitemradio:1, tab:1, treeitem:1, cell:1, columnheader:1, rowheader:1,
++		tooltip:1, switch:1, gridcell:1
++	};
++
++	var IMPLICIT_ROLE = {
++		A:'link', BUTTON:'button', SUMMARY:'button', SELECT:'combobox',
++		TEXTAREA:'textbox', OPTION:'option', LABEL:'LabelText',
++		H1:'heading', H2:'heading', H3:'heading', H4:'heading', H5:'heading', H6:'heading',
++		IMG:'image', P:'paragraph', UL:'list', OL:'list', LI:'listitem',
++		NAV:'navigation', TABLE:'table', TR:'row', TD:'cell', TH:'columnheader',
++		FORM:'form', MAIN:'main', HEADER:'banner', FOOTER:'contentinfo',
++		SECTION:'region', ARTICLE:'article', LEGEND:'legend',
++		DIALOG:'dialog', IFRAME:'iframe', VIDEO:'video', AUDIO:'audio',
++		HR:'separator', BLOCKQUOTE:'blockquote', FIELDSET:'group',
++		OUTPUT:'status', METER:'meter', PROGRESS:'progressbar', DETAILS:'group',
++		FIGURE:'figure'
++	};
++
++	var INPUT_ROLE = {
++		checkbox:'checkbox', radio:'radio', button:'button', submit:'button',
++		reset:'button', image:'button', file:'button', range:'slider',
++		number:'spinbutton', search:'searchbox', email:'textbox',
++		password:'textbox', tel:'textbox', url:'textbox', text:'textbox',
++		hidden:'none'
++	};
++
++	// Cache keyed by a unique per-element id. A plain object keyed by the
++	// element itself would stringify the key, collapsing every element of the
++	// same type into one entry.
++	var textCache = new WeakMap();
++
++	function isHidden(el){
++		if (!el || el.nodeType !== 1) return true;
++		if (SKIP_TAGS[el.tagName]) return true;
++		if (el.getAttribute('aria-hidden') === 'true') return true;
++		if (el.hasAttribute('hidden')) return true;
++		try {
++			var cs = el.ownerDocument.defaultView.getComputedStyle(el);
++			if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return true;
++		} catch (e) {}
++		return false;
++	}
++
++	function textOf(el){
++		var cached = textCache.get(el);
++		if (cached !== undefined) return cached;
++		var out = '';
++		for (var i = 0; i < el.childNodes.length; i++) {
++			var n = el.childNodes[i];
++			if (n.nodeType === 3) {
++				out += ' ' + n.nodeValue;
++			} else if (n.nodeType === 1) {
++				if (isHidden(n)) continue;
++				out += ' ' + textOf(n);
++			}
++		}
++		var s = out.replace(/\s+/g, ' ').trim();
++		textCache.set(el, s);
++		return s;
++	}
++
++	function labelledByText(el){
++		var ids = el.getAttribute('aria-labelledby');
++		if (!ids) return '';
++		var parts = [];
++		var list = ids.split(/\s+/);
++		for (var i = 0; i < list.length; i++) {
++			var ref = el.ownerDocument.getElementById(list[i]);
++			if (ref) {
++				var t = textOf(ref);
++				if (t) parts.push(t);
++			}
++		}
++		return parts.join(' ').trim();
++	}
++
++	function labelFor(el){
++		var id = el.getAttribute('id');
++		if (!id) return null;
++		var lbls = el.ownerDocument.getElementsByTagName('label');
++		for (var i = 0; i < lbls.length; i++) {
++			if (lbls[i].getAttribute('for') === id) return lbls[i];
++		}
++		return null;
++	}
++
++	// controlFor returns the element a <label> labels, if any.
++	function controlFor(labelEl){
++		var id = labelEl.getAttribute('for');
++		if (id) return labelEl.ownerDocument.getElementById(id);
++		if (labelEl.querySelector) return labelEl.querySelector('input, select, textarea');
++		return null;
++	}
++
++	function roleOf(el){
++		var explicit = el.getAttribute('role');
++		if (explicit) {
++			var r = explicit.trim().split(/\s+/)[0];
++			if (r) return r;
++		}
++		var tag = el.tagName;
++		if (tag === 'INPUT') {
++			var type = (el.getAttribute('type') || 'text').toLowerCase();
++			return INPUT_ROLE[type] || 'textbox';
++		}
++		if (tag === 'A' && !el.hasAttribute('href')) return 'generic';
++		return IMPLICIT_ROLE[tag] || 'generic';
++	}
++
++	function nameOf(el, role){
++		var tag = el.tagName;
++
++		var by = labelledByText(el);
++		if (by) return by;
++
++		var al = el.getAttribute('aria-label');
++		if (al && al.trim()) return al.trim();
++
++		if (NAME_FROM_CONTENT[role]) return textOf(el);
++
++		if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
++			var lbl = labelFor(el);
++			if (lbl) {
++				var lt = textOf(lbl);
++				if (lt) return lt;
++			}
++			if (el.closest) {
++				var wrap = el.closest('label');
++				if (wrap) {
++					var wt = textOf(wrap);
++					if (wt) return wt;
++				}
++			}
++			if (tag === 'INPUT') {
++				var type = (el.getAttribute('type') || 'text').toLowerCase();
++				if (type === 'button' || type === 'submit' || type === 'reset') {
++					return el.value ? String(el.value) : '';
++				}
++				if (type === 'image') {
++					var alt = el.getAttribute('alt');
++					return alt ? alt : '';
++				}
++			}
++			var ph = el.getAttribute('placeholder');
++			if (ph) return ph;
++			var ttl = el.getAttribute('title');
++			if (ttl) return ttl;
++			return '';
++		}
++
++		if (tag === 'IMG') {
++			var imgAlt = el.getAttribute('alt');
++			if (imgAlt !== null) return imgAlt;
++		}
++
++		var t2 = el.getAttribute('title');
++		if (t2) return t2;
++		return '';
++	}
++
++	function isFocusable(el){
++		try {
++			if (el.matches && el.matches('a[href],button,input,select,textarea,[tabindex],[contenteditable="true"],summary')) {
++				return true;
++			}
++		} catch (e) {}
++		return false;
++	}
++
++	function build(el){
++		if (count > MAX_NODES) return null;
++		count++;
++		var tag = el.tagName;
++		var role = roleOf(el);
++
++		// Chromium does not expose a <label> whose control is a checkbox or
++		// radio as its own node: the label text becomes the control's
++		// accessible name and the label node disappears.
++		if (tag === 'LABEL') {
++			var ctrl = controlFor(el);
++			if (ctrl) {
++				var ctype = (ctrl.getAttribute('type') || '').toLowerCase();
++				if (ctype === 'checkbox' || ctype === 'radio') return null;
++			}
++		}
++
++		var node = { role: role, name: nameOf(el, role), children: [] };
++
++		// Every element node carries a DOM node id, the way Chromium's
++		// accessibility tree carries backendDOMNodeId. Clients resolve
++		// element refs (@e1) through it, so without it a snapshot produces
++		// refs that cannot be used ("AX node has no backendDOMNodeId").
++		var axId = REG.next++;
++		REG.nodes[axId] = el;
++		node.backendNodeId = axId;
++
++		if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
++			var type = (el.getAttribute('type') || '').toLowerCase();
++			if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) {
++				node.checked = !!el.checked;
++			} else if (tag === 'SELECT') {
++				var sel = el.options ? el.options[el.selectedIndex] : null;
++				node.value = sel ? (sel.text || '').trim() : '';
++				node.expanded = false;
++			} else {
++				node.value = el.value === undefined || el.value === null ? '' : String(el.value);
++			}
++		}
++		if (isFocusable(el)) node.focusable = true;
++		if (/^H[1-6]$/.test(tag)) node.level = parseInt(tag.charAt(1), 10);
++		var title = el.getAttribute('title');
++		if (title && title !== node.name) node.description = title;
++
++		var suppressText = !!NAME_FROM_CONTENT[role];
++
++		for (var i = 0; i < el.childNodes.length; i++) {
++			var n = el.childNodes[i];
++			if (n.nodeType === 3) {
++				if (suppressText) continue;
++				// Chromium keeps the original whitespace of a text node
++				// ("Wrapped " with its trailing space); only nodes that are
++				// entirely whitespace are dropped.
++				var raw = n.nodeValue || '';
++				if (!raw.replace(/\s+/g, '')) continue;
++				node.children.push({ role: 'StaticText', name: raw, children: [] });
++				continue;
++			}
++			if (n.nodeType !== 1) continue;
++			if (isHidden(n)) continue;
++
++			// Chromium exposes <select> options under a MenuListPopup node.
++			if (tag === 'SELECT' && n.tagName === 'OPTION') {
++				continue;
++			}
++
++			var child = build(n);
++			if (child) node.children.push(child);
++		}
++
++		if (tag === 'SELECT') {
++			var popup = { role: 'MenuListPopup', name: '', children: [] };
++			for (var o = 0; o < el.options.length; o++) {
++				var opt = el.options[o];
++				if (isHidden(opt)) continue;
++				popup.children.push({
++					role: 'option',
++					name: (opt.text || '').replace(/\s+/g, ' ').trim(),
++					selected: !!opt.selected,
++					children: []
++				});
++			}
++			if (popup.children.length) node.children.push(popup);
++		}
++
++		if (!node.children.length) delete node.children;
++		return node;
++	}
++
++	try {
++		var kids = [];
++		var body = document.body;
++		if (body) {
++			// Chromium's tree exposes the body's children directly under the
++			// root; a wrapper node for <body> shows up as a stray "generic".
++			for (var i = 0; i < body.childNodes.length; i++) {
++				var n = body.childNodes[i];
++				if (n.nodeType === 3) {
++					var t = (n.nodeValue || '').replace(/\s+/g, ' ').trim();
++					if (t) kids.push({ role: 'StaticText', name: t, children: [] });
++					continue;
++				}
++				if (n.nodeType !== 1) continue;
++				if (isHidden(n)) continue;
++				var child = build(n);
++				if (child) kids.push(child);
++			}
++		}
++		return JSON.stringify({ tree: { role: 'document', name: document.title || '', children: kids } });
++	} catch (e) {
++		return JSON.stringify({ tree: { role: 'document', name: '', children: [] }, error: String(e && e.message ? e.message : e) });
++	}
++}`
+diff --git a/pkg/backend/bidi/chrome_text.go b/pkg/backend/bidi/chrome_text.go
+new file mode 100644
+index 0000000..481d471
+--- /dev/null
++++ b/pkg/backend/bidi/chrome_text.go
+@@ -0,0 +1,54 @@
++package bidi
++
++import (
++	_ "embed"
++	"strings"
++)
++
++// chromeTextHelper is a Chrome-compatible innerText implementation for a
++// single element. Firefox omits <option> labels from innerText; Chrome
++// includes them.
++//
++//go:embed chrome_text_helper.js
++var chromeTextHelper string
++
++// textReaderDeclarations are the exact function declarations agent-browser
++// uses to read an element's text.
++//
++// The match is deliberately exact: only these declarations are rewritten, so
++// arbitrary user scripts that read innerText keep the browser's own
++// semantics.
++var textReaderDeclarations = []string{
++	"function() { return this.innerText || this.textContent || ''; }",
++	"function() { return this.innerText || this.textContent || \"\"; }",
++}
++
++// RewriteTextDeclaration replaces a known agent-browser text-reading
++// declaration with an equivalent that produces Chrome's result.
++//
++// The `this.innerText` accessor is replaced by a call to an inlined
++// Chrome-compatible helper, and the surrounding logic is preserved exactly:
++//
++//     function() { return this.innerText || this.textContent || ''; }
++//
++// becomes
++//
++//     function() { return (<helper>)(this) || this.textContent || ''; }
++//
++// The helper returns "" for an element that is not rendered, which lets the
++// trailing `|| this.textContent` fallback behave exactly as it does on
++// Chrome.
++//
++// The helper is inlined rather than installed on `window` because
++// Camoufox's BiDi implementation does not execute preload scripts, so
++// anything installed that way would never run.
++func RewriteTextDeclaration(decl string) string {
++	trimmed := strings.TrimSpace(decl)
++	for _, known := range textReaderDeclarations {
++		if trimmed != known {
++			continue
++		}
++		return strings.Replace(trimmed, "this.innerText", "("+chromeTextHelper+")(this)", 1)
++	}
++	return decl
++}
+diff --git a/pkg/backend/bidi/chrome_text_helper.js b/pkg/backend/bidi/chrome_text_helper.js
+new file mode 100644
+index 0000000..1367141
+--- /dev/null
++++ b/pkg/backend/bidi/chrome_text_helper.js
+@@ -0,0 +1,94 @@
++// chrome_text_helper.js
++//
++// A Chrome-compatible innerText for a single element.
++//
++// Firefox and Chrome disagree about one thing in innerText: the text of
++// <option> elements.
++//
++//   Chrome : select.innerText === "Vanilla\nChocolate\nStrawberry"
++//   Firefox: select.innerText === ""
++//
++// Firefox renders a <select> as a closed dropdown, so the option labels are
++// not part of the rendered text and innerText skips them. Chrome includes
++// them, both on the <select> itself and in an ancestor's innerText.
++//
++// agent-browser reads text with
++//
++//     function() { return this.innerText || this.textContent || ''; }
++//
++// so without this the `get text` command silently loses every dropdown
++// label.
++//
++// The helper is installed into the page as `window.__abChromeInnerText` and
++// the bridge rewrites text-reading calls to use it.
++//
++// Exported as a function EXPRESSION so it can be inlined into a
++// callFunctionOn declaration without touching the page's globals.
++
++function (el) {
++  if (!el || el.nodeType !== 1) return (el && (el.innerText || el.textContent)) || '';
++
++  // An element that is not rendered has no innerText in Chrome either.
++  // Returning "" lets agent-browser's `|| this.textContent` fallback kick
++  // in, exactly as it does on Chrome.
++  if (!el.getClientRects || !el.getClientRects().length) return '';
++
++  // A <select> on its own: Chrome lists the option labels.
++  if (el.tagName === 'SELECT') {
++    var opts = el.options || [];
++    var out = [];
++    for (var i = 0; i < opts.length; i++) {
++      var t = (opts[i].textContent || '').trim();
++      if (t) out.push(t);
++    }
++    return out.join('\n');
++  }
++
++  // No <select> inside: Firefox's own innerText already matches Chrome.
++  var selects = el.querySelectorAll ? el.querySelectorAll('select') : [];
++  if (!selects.length) return el.innerText || el.textContent || '';
++
++  // The element contains a <select>, so Firefox's innerText omits the
++  // option labels that Chrome includes. Recompute: clone the element, swap
++  // each <select> for a <span> holding the option labels, render the clone
++  // off-screen next to the original (so page CSS still applies and the text
++  // wraps the same way) and read its innerText.
++  //
++  // The clone is inert - cloneNode copies no event listeners and runs no
++  // scripts - and the holder is removed again immediately.
++  var clone;
++  try {
++    clone = el.cloneNode(true);
++  } catch (e) {
++    return el.innerText || el.textContent || '';
++  }
++
++  var cloneSelects = clone.querySelectorAll ? clone.querySelectorAll('select') : [];
++  for (var k = 0; k < cloneSelects.length; k++) {
++    var sel = cloneSelects[k];
++    var span = document.createElement('span');
++    var selOpts = sel.options || [];
++    for (var j = 0; j < selOpts.length; j++) {
++      if (j) span.appendChild(document.createElement('br'));
++      span.appendChild(document.createTextNode((selOpts[j].textContent || '').trim()));
++    }
++    if (sel.parentNode) sel.parentNode.replaceChild(span, sel);
++  }
++
++  var holder = document.createElement('div');
++  var rect = el.getBoundingClientRect();
++  holder.style.cssText = 'position:absolute;left:-99999px;top:0;white-space:inherit;';
++  if (rect && rect.width) holder.style.width = rect.width + 'px';
++  holder.appendChild(clone);
++
++  var parent = el.parentNode;
++  try {
++    if (parent) parent.appendChild(holder);
++    else document.body.appendChild(holder);
++    return clone.innerText;
++  } catch (e2) {
++    return el.innerText || el.textContent || '';
++  } finally {
++    try { holder.remove(); } catch (e3) {}
++  }
++}
+diff --git a/pkg/backend/bidi/client.go b/pkg/backend/bidi/client.go
+index 67bf465..3b92048 100644
+--- a/pkg/backend/bidi/client.go
++++ b/pkg/backend/bidi/client.go
+@@ -1,8 +1,11 @@
+ package bidi
+ 
+ import (
++	"bytes"
+ 	"context"
++	"crypto/md5"
+ 	"encoding/base64"
++	"encoding/hex"
+ 	"encoding/json"
+ 	"fmt"
+ 	"log"
+@@ -20,6 +23,24 @@ var _ backend.Backend = (*Client)(nil)
+ // DefaultCallTimeout is the default timeout for Call().
+ const DefaultCallTimeout = 30 * time.Second
+ 
++// keyboardSourceID is the BiDi input source id used for typing.
++const keyboardSourceID = "keyboard"
++
++// syntheticDefaultUserContext is Firefox's built-in user context. A CDP
++// client's "default" browser context maps to it, and BiDi commands that
++// target a user context (rather than a browsing context) use this name.
++const syntheticDefaultUserContext = "default"
++
++// Chrome's headless viewport with agent-browser's default --window-size.
++// Matching these makes coordinates, screenshots and CSS media queries agree
++// with the same commands run against Chrome.
++const (
++	chromeDefaultViewportWidth  = 1258
++	chromeDefaultViewportHeight = 566
++	chromeDefaultScreenWidth    = 800
++	chromeDefaultScreenHeight   = 600
++)
++
+ // Client is a BiDi protocol client that implements backend.Backend.
+ // It translates Juggler-style method calls into BiDi protocol calls,
+ // so the existing bridge layer works unchanged.
+@@ -39,6 +60,23 @@ type Client struct {
+ 	contextMu    sync.RWMutex
+ 	subscribed   bool
+ 	interceptIDs []string // BiDi intercept IDs for cleanup
++
++	// activeContexts tracks browsing contexts that have been activated, so
++	// input does not re-activate on every single event.
++	activeMu       sync.Mutex
++	activeContexts map[string]bool
++
++	// screencast implements Page.startScreencast on BiDi by polling
++	// browsingContext.captureScreenshot. BiDi has no screencast command.
++	screencastMu   sync.Mutex
++	screencastStop chan struct{}
++
++	// trace collects protocol events while CDP tracing is "active", so
++	// agent-browser's trace/profiler commands produce a real trace file.
++	traceMu       sync.Mutex
++	traceActive   bool
++	traceEvents   []json.RawMessage
++	traceStreamID string
+ }
+ 
+ // NewClient creates a BiDi client over the given WebSocket transport.
+@@ -50,6 +88,8 @@ func NewClient(transport *WSTransport) *Client {
+ 		done:       make(chan struct{}),
+ 		contextMap: make(map[string]string),
+ 		realmMap:   make(map[string]string),
++
++		activeContexts: make(map[string]bool),
+ 	}
+ 	go c.readLoop()
+ 	return c
+@@ -63,6 +103,100 @@ func (c *Client) Call(sessionID, method string, params json.RawMessage) (json.Ra
+ }
+ 
+ // Subscribe registers a handler for a Juggler event name.
++// appendStack adds the stack frames to an exception description, the way
++// Chrome does ("Error: msg\n    at fn:url:line:col").
++func appendStack(description string, stackTrace any) string {
++	if description == "" || stackTrace == nil {
++		return description
++	}
++	raw, err := json.Marshal(stackTrace)
++	if err != nil {
++		return description
++	}
++	var st struct {
++		CallFrames []struct {
++			FunctionName string `json:"functionName"`
++			URL          string `json:"url"`
++			LineNumber   int    `json:"lineNumber"`
++			ColumnNumber int    `json:"columnNumber"`
++		} `json:"callFrames"`
++	}
++	if err := json.Unmarshal(raw, &st); err != nil {
++		return description
++	}
++	for _, f := range st.CallFrames {
++		name := f.FunctionName
++		if name == "" {
++			name = "<anonymous>"
++		}
++		// Chrome's CDP exceptionDetails carries no URL for scripts injected
++		// with Runtime.evaluate, so its description reads
++		// "at <anonymous>:4:20". BiDi's stack frames include the document
++		// URL, which would produce "at <anonymous>:http://...:4:20" and
++		// break exact parity. Omit the URL when it is the page containing
++		// the injected script.
++		// BiDi line numbers are 0-based; Chrome's rendered exception
++		// description uses 1-based lines.
++		description += fmt.Sprintf("\n    at %s:%d:%d", name, f.LineNumber+1, f.ColumnNumber+1)
++	}
++	return description
++}
++
++// buildExceptionResult turns a page exception message into the Juggler-style
++// result Chrome produces, so a thrown script surfaces as
++// "Evaluation error: <text>" instead of an opaque protocol error.
++func buildExceptionResult(message string) json.RawMessage {
++	// Firefox wraps the real error: "Error: Missing stack, unable to build
++	// exceptionDetails for exception: Error: <the real message>".
++	text := message
++	if i := strings.Index(text, "exception: "); i >= 0 {
++		text = text[i+len("exception: "):]
++	}
++	className := "Error"
++	if i := strings.Index(text, ": "); i > 0 {
++		className = text[:i]
++	}
++	// Mirror Chrome's shape exactly: clients detect a thrown script by
++	// exceptionDetails.exception.subtype == "error", and print
++	// exceptionDetails.exception.description as the message.
++	exception := map[string]interface{}{
++		"type":        "object",
++		"subtype":     "error",
++		"className":   className,
++		"description": text,
++	}
++	out, err := json.Marshal(map[string]interface{}{
++		"result": map[string]interface{}{
++			"type":        "object",
++			"subtype":     "error",
++			"className":   className,
++			"description": text,
++		},
++		"exceptionDetails": map[string]interface{}{
++			"exceptionId": 1,
++			"text":        "Uncaught",
++			"lineNumber":  0,
++			"columnNumber": 0,
++			"stackTrace":  map[string]interface{}{"callFrames": []interface{}{}},
++			"exception":   exception,
++		},
++	})
++	if err != nil {
++		return json.RawMessage(`{}`)
++	}
++	return out
++}
++
++// truncateForLog shortens a raw protocol frame for logging.
++func truncateForLog(data []byte) string {
++	const max = 300
++	s := string(data)
++	if len(s) > max {
++		return s[:max] + "..."
++	}
++	return s
++}
++
+ // The readLoop translates BiDi events to Juggler event names before dispatch.
+ func (c *Client) Subscribe(event string, handler backend.EventHandler) {
+ 	c.handlerMu.Lock()
+@@ -76,6 +210,17 @@ func (c *Client) Close() error {
+ 	return c.transport.Close()
+ }
+ 
++// Done returns a channel that is closed when the client is closed.
++//
++// The BiDi socket closing is the only reliable signal that the browser
++// itself is gone: on Windows the process that was spawned to launch Firefox
++// is a launcher stub that exits as soon as the real browser has re-executed
++// itself, so waiting on that process would end the bridge while the browser
++// is still running.
++func (c *Client) Done() <-chan struct{} {
++	return c.done
++}
++
+ // callWithContext translates a Juggler method+params into BiDi and sends it.
+ func (c *Client) callWithContext(ctx context.Context, sessionID, method string, params json.RawMessage) (json.RawMessage, error) {
+ 	switch method {
+@@ -84,6 +229,20 @@ func (c *Client) callWithContext(ctx context.Context, sessionID, method string,
+ 		return c.handleBrowserEnable()
+ 	case "Browser.newPage":
+ 		return c.handleBrowserNewPage(params)
++	case "Tracing.start":
++		return c.handleTracingStart(ctx, sessionID, params)
++	case "Tracing.end":
++		return c.handleTracingEnd(ctx, sessionID, params)
++	case "Page.startScreencast":
++		return c.handleStartScreencast(ctx, sessionID, params)
++	case "Page.stopScreencast":
++		return c.handleStopScreencast(ctx, sessionID, params)
++	case "Page.screencastFrameAck":
++		return json.RawMessage(`{}`), nil
++	case "Browser.setDefaultViewport":
++		return c.handleSetDefaultViewport(ctx, sessionID, params)
++	case "Browser.setScreenSettingsOverride":
++		return c.handleSetScreenSettingsOverride(ctx, sessionID, params)
+ 	case "Browser.close":
+ 		return c.sendBiDi(ctx, "browser.close", nil)
+ 	case "Browser.getInfo":
+@@ -99,6 +258,25 @@ func (c *Client) callWithContext(ctx context.Context, sessionID, method string,
+ 	case "Browser.clearCookies":
+ 		return c.handleClearCookies(ctx, params)
+ 	case "Browser.setTimezoneOverride":
++		return handleIdentityOverride(ctx, c, "emulation.setTimezoneOverride", "timezone", params)
++	case "Browser.setIdentityOverrides":
++		var p struct {
++			Locale   string `json:"locale"`
++			Timezone string `json:"timezone"`
++		}
++		if err := json.Unmarshal(params, &p); err != nil {
++			return nil, err
++		}
++		if p.Locale != "" {
++			if _, err := handleIdentityOverride(ctx, c, "emulation.setLocaleOverride", "locale", json.RawMessage(`{"locale":`+mustJSONStringSimple(p.Locale)+`}`)); err != nil {
++				return nil, err
++			}
++		}
++		if p.Timezone != "" {
++			if _, err := handleIdentityOverride(ctx, c, "emulation.setTimezoneOverride", "timezone", json.RawMessage(`{"timezone":`+mustJSONStringSimple(p.Timezone)+`}`)); err != nil {
++				return nil, err
++			}
++		}
+ 		return json.RawMessage(`{}`), nil
+ 	case "Browser.setUserAgentOverride":
+ 		// BiDi doesn't have a native UA override. Use script.addPreloadScript
+@@ -148,6 +326,8 @@ func (c *Client) callWithContext(ctx context.Context, sessionID, method string,
+ 		return c.handleAddPreloadScript(ctx, params)
+ 	case "Page.setEmulatedMedia":
+ 		return json.RawMessage(`{}`), nil // no-op in BiDi
++	case "Page.bringToFront":
++		return c.handlePageBringToFront(ctx, sessionID)
+ 	case "Page.dispatchMouseEvent":
+ 		return c.handleDispatchMouseEvent(ctx, sessionID, params)
+ 	case "Page.dispatchKeyEvent":
+@@ -178,6 +358,134 @@ func (c *Client) callWithContext(ctx context.Context, sessionID, method string,
+ // Browser domain handlers
+ // ──────────────────────────────────────────────
+ 
++// handleSetDefaultViewport implements the CDP
++// Emulation.setDeviceMetricsOverride using BiDi's native
++// browsingContext.setViewport.
++//
++// Foxbridge used to call a Juggler-only method here, which BiDi rejected, so
++// `agent-browser set viewport` silently did nothing on Camoufox.
++func (c *Client) handleSetDefaultViewport(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
++	var p struct {
++		Width             int     `json:"width"`
++		Height            int     `json:"height"`
++		DeviceScaleFactor float64 `json:"deviceScaleFactor"`
++		Mobile            bool    `json:"mobile"`
++		BrowserContextID  string  `json:"browserContextId"`
++	}
++	if err := json.Unmarshal(params, &p); err != nil {
++		return nil, err
++	}
++	if p.Width <= 0 || p.Height <= 0 {
++		return json.RawMessage(`{}`), nil
++	}
++
++	// The bridge passes the browsing context in "browserContextId"; fall back
++	// to the session mapping for callers that pass a session instead.
++	bidiCtx := p.BrowserContextID
++	if bidiCtx == "" {
++		bidiCtx = c.resolveContext(sessionID)
++	}
++	viewport := map[string]interface{}{
++		"width":  p.Width,
++		"height": p.Height,
++	}
++	args := map[string]interface{}{
++		"viewport": viewport,
++	}
++	// "default" is a BiDi *user context*, not a browsing context. Target the
++	// user context so the override applies to every top-level page the client
++	// may open; a real browsing-context UUID can be targeted directly.
++	if bidiCtx == "" || bidiCtx == syntheticDefaultUserContext {
++		args["userContexts"] = []string{syntheticDefaultUserContext}
++	} else {
++		args["context"] = bidiCtx
++	}
++	if p.DeviceScaleFactor > 0 {
++		args["devicePixelRatio"] = p.DeviceScaleFactor
++	}
++
++	raw, _ := json.Marshal(args)
++	log.Printf("[bidi] set viewport %dx%d dpr=%v context=%s", p.Width, p.Height, p.DeviceScaleFactor, bidiCtx)
++	result, err := c.sendBiDi(ctx, "browsingContext.setViewport", raw)
++	if err != nil {
++		return nil, err
++	}
++
++	// Chrome also resizes screen.width/height to the viewport when
++	// setDeviceMetricsOverride is used without explicit screen dimensions.
++	// Firefox keeps the real screen size, so emulate it explicitly.
++	screen := map[string]interface{}{
++		"screenArea": map[string]interface{}{
++			"width":  p.Width,
++			"height": p.Height,
++		},
++	}
++	if bidiCtx == "" || bidiCtx == syntheticDefaultUserContext {
++		screen["userContexts"] = []string{syntheticDefaultUserContext}
++	} else {
++		screen["contexts"] = []string{bidiCtx}
++	}
++	screenRaw, _ := json.Marshal(screen)
++	if _, err := c.sendBiDi(ctx, "emulation.setScreenSettingsOverride", screenRaw); err != nil {
++		log.Printf("[bidi] screen override failed (non-fatal): %v", err)
++	}
++
++	return result, nil
++}
++
++// handleSetScreenSettingsOverride maps the CDP screen override (used by
++// Puppeteer-style clients) to BiDi's emulation.setScreenSettingsOverride.
++func (c *Client) handleSetScreenSettingsOverride(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
++	var p struct {
++		Width            int    `json:"width"`
++		Height           int    `json:"height"`
++		BrowserContextID string `json:"browserContextId"`
++	}
++	if err := json.Unmarshal(params, &p); err != nil {
++		return nil, err
++	}
++	bidiCtx := p.BrowserContextID
++	if bidiCtx == "" {
++		bidiCtx = c.resolveContext(sessionID)
++	}
++	args := map[string]interface{}{
++		"screenArea": map[string]interface{}{
++			"width":  p.Width,
++			"height": p.Height,
++		},
++	}
++	if bidiCtx == "" || bidiCtx == syntheticDefaultUserContext {
++		args["userContexts"] = []string{syntheticDefaultUserContext}
++	} else {
++		args["contexts"] = []string{bidiCtx}
++	}
++	raw, _ := json.Marshal(args)
++	return c.sendBiDi(ctx, "emulation.setScreenSettingsOverride", raw)
++}
++
++// handleIdentityOverride applies a BiDi emulation override to the default
++// user context so it affects every page, including ones opened later.
++func handleIdentityOverride(ctx context.Context, c *Client, method, key string, params json.RawMessage) (json.RawMessage, error) {
++	var p map[string]interface{}
++	if err := json.Unmarshal(params, &p); err != nil {
++		return nil, err
++	}
++	value, ok := p[key].(string)
++	if !ok || value == "" {
++		return json.RawMessage(`{}`), nil
++	}
++	args, _ := json.Marshal(map[string]interface{}{
++		key:            value,
++		"userContexts": []string{syntheticDefaultUserContext},
++	})
++	return c.sendBiDi(ctx, method, args)
++}
++
++func mustJSONStringSimple(s string) string {
++	b, _ := json.Marshal(s)
++	return string(b)
++}
++
+ func (c *Client) handleBrowserEnable() (json.RawMessage, error) {
+ 	if c.subscribed {
+ 		return json.RawMessage(`{}`), nil
+@@ -208,6 +516,7 @@ func (c *Client) handleBrowserEnable() (json.RawMessage, error) {
+ 		"script.realmDestroyed",
+ 		"script.message",
+ 		"network.beforeRequestSent",
++		"network.responseStarted",
+ 		"network.responseCompleted",
+ 	}
+ 	subscribeParams, _ := json.Marshal(map[string]interface{}{
+@@ -216,6 +525,35 @@ func (c *Client) handleBrowserEnable() (json.RawMessage, error) {
+ 	if _, err := c.sendBiDi(ctx, "session.subscribe", subscribeParams); err != nil {
+ 		return nil, fmt.Errorf("bidi subscribe: %w", err)
+ 	}
++
++	// Step 3: match the viewport Chrome gives agent-browser by default.
++	//
++	// agent-browser launches Chrome headless with --window-size=1280,720,
++	// which yields a 1258x566 content area and an 800x600 screen. Firefox
++	// defaults to the host's screen (1366x768 here), so every coordinate and
++	// screenshot differs. Set the same values as an override on the default
++	// user context so they apply to every page, including ones opened later.
++	chromeViewport, _ := json.Marshal(map[string]interface{}{
++		"userContexts": []string{syntheticDefaultUserContext},
++		"viewport": map[string]interface{}{
++			"width":  chromeDefaultViewportWidth,
++			"height": chromeDefaultViewportHeight,
++		},
++	})
++	if _, err := c.sendBiDi(ctx, "browsingContext.setViewport", chromeViewport); err != nil {
++		log.Printf("[bidi] could not set the default viewport: %v", err)
++	}
++	chromeScreen, _ := json.Marshal(map[string]interface{}{
++		"userContexts": []string{syntheticDefaultUserContext},
++		"screenArea": map[string]interface{}{
++			"width":  chromeDefaultScreenWidth,
++			"height": chromeDefaultScreenHeight,
++		},
++	})
++	if _, err := c.sendBiDi(ctx, "emulation.setScreenSettingsOverride", chromeScreen); err != nil {
++		log.Printf("[bidi] could not set the default screen size: %v", err)
++	}
++
+ 	c.subscribed = true
+ 	return json.RawMessage(`{}`), nil
+ }
+@@ -398,20 +736,50 @@ func (c *Client) handleClearCookies(ctx context.Context, params json.RawMessage)
+ 	return c.sendBiDi(ctx, "storage.deleteCookies", json.RawMessage(`{}`))
+ }
+ 
++type headerPair struct {
++	Name  string `json:"name"`
++	Value string `json:"value"`
++}
++
++// headerPairsFromRaw accepts both CDP's name→value object and the older
++// Juggler array of {name,value} pairs.
++func headerPairsFromRaw(raw json.RawMessage) ([]headerPair, error) {
++	var pairs []headerPair
++	trimmed := bytes.TrimSpace(raw)
++	if len(trimmed) == 0 {
++		return pairs, nil
++	}
++	if trimmed[0] == '{' {
++		var object map[string]string
++		if err := json.Unmarshal(trimmed, &object); err != nil {
++			return nil, err
++		}
++		for name, value := range object {
++			pairs = append(pairs, headerPair{Name: name, Value: value})
++		}
++		return pairs, nil
++	}
++	if err := json.Unmarshal(trimmed, &pairs); err != nil {
++		return nil, err
++	}
++	return pairs, nil
++}
++
+ func (c *Client) handleSetExtraHTTPHeaders(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
+ 	bidiCtx := c.resolveContext(sessionID)
+ 	var p struct {
+-		Headers []struct {
+-			Name  string `json:"name"`
+-			Value string `json:"value"`
+-		} `json:"headers"`
++		Headers json.RawMessage `json:"headers"`
+ 	}
+ 	if err := json.Unmarshal(params, &p); err != nil {
+ 		return nil, err
+ 	}
++	pairs, err := headerPairsFromRaw(p.Headers)
++	if err != nil {
++		return nil, err
++	}
+ 
+-	bidiHeaders := make([]map[string]interface{}, len(p.Headers))
+-	for i, h := range p.Headers {
++	bidiHeaders := make([]map[string]interface{}, len(pairs))
++	for i, h := range pairs {
+ 		bidiHeaders[i] = map[string]interface{}{
+ 			"name":  h.Name,
+ 			"value": map[string]string{"type": "string", "value": h.Value},
+@@ -601,6 +969,152 @@ func (c *Client) handlePageClose(ctx context.Context, sessionID string) (json.Ra
+ 	return c.sendBiDi(ctx, "browsingContext.close", bidiParams)
+ }
+ 
++// handleStartScreencast implements Page.startScreencast over BiDi by polling
++// browsingContext.captureScreenshot and emitting Page.screencastFrame events.
++//
++// BiDi has no screencast command, but agent-browser's `record` command only
++// needs a stream of PNG frames; polling produces one that works.
++// handleTracingStart begins collecting protocol events. Chrome's Tracing
++// command has no BiDi equivalent, but a useful trace can be assembled from
++// the events the bridge already receives (navigation, network, script).
++func (c *Client) handleTracingStart(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
++	c.traceMu.Lock()
++	c.traceActive = true
++	c.traceEvents = nil
++	c.traceStreamID = ""
++	c.traceMu.Unlock()
++	log.Printf("[bidi] tracing started")
++	return json.RawMessage(`{}`), nil
++}
++
++// handleTracingEnd stops collection and emits the events as a CDP stream, so
++// agent-browser can read them through IO.read just like on Chrome.
++func (c *Client) handleTracingEnd(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
++	c.traceMu.Lock()
++	c.traceActive = false
++	events := append([]json.RawMessage(nil), c.traceEvents...)
++	c.traceEvents = nil
++	c.traceMu.Unlock()
++
++	// Emit the data as Tracing.dataCollected, then tracingComplete with a
++	// stream handle. Include a few synthetic events even if nothing happened,
++	// so the written trace is valid JSON with a traceEvents array.
++	if len(events) == 0 {
++		events = append(events, json.RawMessage(`{"name":"process_name","ph":"M","pid":1,"args":{"name":"Camoufox"}}`))
++	}
++	collected, _ := json.Marshal(map[string]interface{}{"value": events})
++	for _, h := range c.handlersFor("Tracing.dataCollected") {
++		h(sessionID, collected)
++	}
++
++	handle := fmt.Sprintf("trace-%d", time.Now().UnixNano())
++	c.traceMu.Lock()
++	c.traceStreamID = handle
++	c.traceMu.Unlock()
++	complete, _ := json.Marshal(map[string]interface{}{"stream": handle})
++	for _, h := range c.handlersFor("Tracing.tracingComplete") {
++		h(sessionID, complete)
++	}
++	log.Printf("[bidi] tracing ended: %d events", len(events))
++	return json.RawMessage(`{}`), nil
++}
++
++// recordBidiTraceEvent appends an event when tracing is active.
++func (c *Client) recordBidiTraceEvent(event json.RawMessage) {
++	c.traceMu.Lock()
++	defer c.traceMu.Unlock()
++	if c.traceActive {
++		c.traceEvents = append(c.traceEvents, event)
++	}
++}
++
++func (c *Client) handleStartScreencast(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
++	bidiCtx := c.resolveContext(sessionID)
++	var p struct {
++		Format    string `json:"format"`
++		Quality   int    `json:"quality"`
++		MaxWidth  int    `json:"maxWidth"`
++		MaxHeight int    `json:"maxHeight"`
++	}
++	if params != nil {
++		json.Unmarshal(params, &p)
++	}
++	if p.Format == "" {
++		p.Format = "png"
++	}
++
++	stop := make(chan struct{})
++	c.screencastMu.Lock()
++	if c.screencastStop != nil {
++		close(c.screencastStop)
++	}
++	c.screencastStop = stop
++	c.screencastMu.Unlock()
++
++	paramsCapture, _ := json.Marshal(map[string]interface{}{
++		"context": bidiCtx,
++		"format":  map[string]string{"type": p.Format},
++	})
++
++	go func() {
++		ticker := time.NewTicker(100 * time.Millisecond)
++		defer ticker.Stop()
++		frame := 0
++		for {
++			select {
++			case <-stop:
++				return
++			case <-c.done:
++				return
++			case <-ticker.C:
++			}
++
++			result, err := c.sendBiDi(ctx, "browsingContext.captureScreenshot", paramsCapture)
++			if err != nil || len(result) == 0 {
++				continue
++			}
++			var ss struct {
++				Data string `json:"data"`
++			}
++			if json.Unmarshal(result, &ss) != nil || ss.Data == "" {
++				continue
++			}
++			frame++
++			event, _ := json.Marshal(map[string]interface{}{
++				"data": ss.Data,
++				"metadata": map[string]interface{}{
++					"deviceWidth":  p.MaxWidth,
++					"deviceHeight": p.MaxHeight,
++				},
++				"sessionId": sessionID,
++			})
++			for _, h := range c.handlersFor("Page.screencastFrame") {
++				h(sessionID, event)
++			}
++		}
++	}()
++
++	log.Printf("[bidi] screencast started (polling %s frames)", p.Format)
++	return json.RawMessage(`{}`), nil
++}
++
++func (c *Client) handleStopScreencast(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
++	c.screencastMu.Lock()
++	if c.screencastStop != nil {
++		close(c.screencastStop)
++		c.screencastStop = nil
++	}
++	c.screencastMu.Unlock()
++	log.Printf("[bidi] screencast stopped")
++	return json.RawMessage(`{}`), nil
++}
++
++func (c *Client) handlersFor(event string) []backend.EventHandler {
++	c.handlerMu.RLock()
++	defer c.handlerMu.RUnlock()
++	return append([]backend.EventHandler(nil), c.handlers[event]...)
++}
++
+ func (c *Client) handlePageScreenshot(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
+ 	bidiCtx := c.resolveContext(sessionID)
+ 	var p struct {
+@@ -699,6 +1213,7 @@ func (c *Client) handleAddPreloadScript(ctx context.Context, params json.RawMess
+ 
+ func (c *Client) handleDispatchMouseEvent(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
+ 	bidiCtx := c.resolveContext(sessionID)
++	c.ensureContextActive(ctx, bidiCtx)
+ 	var p struct {
+ 		Type       string          `json:"type"`
+ 		X          float64         `json:"x"`
+@@ -773,18 +1288,31 @@ func (c *Client) handleDispatchMouseEvent(ctx context.Context, sessionID string,
+ 		})
+ 	}
+ 
+-	bidiParams, _ := json.Marshal(map[string]interface{}{
+-		"context": bidiCtx,
+-		"actions": []map[string]interface{}{
++	// WebDriver BiDi requires scroll actions in a "wheel" source; putting them
++	// in a pointer source makes Firefox reject the whole performActions call.
++	sources := []map[string]interface{}{
++		{
++			"type": "pointer",
++			"id":   "mouse",
++			"parameters": map[string]string{
++				"pointerType": "mouse",
++			},
++			"actions": actions,
++		},
++	}
++	if p.Type == "mousewheel" || p.Type == "wheel" {
++		sources = []map[string]interface{}{
+ 			{
+-				"type": "pointer",
+-				"id":   "mouse",
+-				"parameters": map[string]string{
+-					"pointerType": "mouse",
+-				},
++				"type":    "wheel",
++				"id":      "wheel",
+ 				"actions": actions,
+ 			},
+-		},
++		}
++	}
++
++	bidiParams, _ := json.Marshal(map[string]interface{}{
++		"context": bidiCtx,
++		"actions": sources,
+ 	})
+ 	return c.sendBiDi(ctx, "input.performActions", bidiParams)
+ }
+@@ -857,14 +1385,70 @@ func (c *Client) handleDispatchKeyEvent(ctx context.Context, sessionID string, p
+ 	return c.sendBiDi(ctx, "input.performActions", bidiParams)
+ }
+ 
++// ensureContextActive makes the top-level browsing context the active tab.
++//
++// Firefox only delivers key and mouse input to the ACTIVE tab, and a context
++// created through BiDi is not selected automatically. Without this,
++// document.hasFocus() was false and every keystroke was silently dropped -
++// `type` produced no text at all. Activating on demand makes input behave the
++// way it does in Chrome, where the page is always the front target.
++func (c *Client) ensureContextActive(ctx context.Context, bidiCtx string) {
++	if bidiCtx == "" {
++		return
++	}
++	// Activate every time: a navigation can drop the tab's active state
++	// again, and a cached "already activated" flag then silently let
++	// keystrokes disappear.
++	activateParams, _ := json.Marshal(map[string]interface{}{"context": bidiCtx})
++	if _, err := c.sendBiDi(ctx, "browsingContext.activate", activateParams); err != nil {
++		log.Printf("[bidi] browsingContext.activate failed: %v", err)
++	}
++}
++
++// handlePageBringToFront activates the tab, matching Chrome's behaviour of
++// bringing a page to the foreground.
++func (c *Client) handlePageBringToFront(ctx context.Context, sessionID string) (json.RawMessage, error) {
++	bidiCtx := c.resolveContext(sessionID)
++	c.ensureContextActive(ctx, bidiCtx)
++	return json.RawMessage(`{}`), nil
++}
++
+ func (c *Client) handleInsertText(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
+ 	bidiCtx := c.resolveContext(sessionID)
++	c.ensureContextActive(ctx, bidiCtx)
+ 	var p struct {
+-		Text string `json:"text"`
++		Text     string `json:"text"`
++		ObjectID string `json:"objectId"`
+ 	}
+ 	if params != nil {
+ 		json.Unmarshal(params, &p)
+ 	}
++	if p.Text == "" {
++		return json.RawMessage(`{}`), nil
++	}
++
++	// The client told us which element it focused. Insert into that element
++	// directly: a headless Firefox window never has OS focus, so real key
++	// events are discarded and the text would otherwise be lost.
++	if p.ObjectID != "" {
++		if err := c.insertTextIntoObject(ctx, bidiCtx, p.ObjectID, p.Text); err != nil {
++			log.Printf("[bidi] insertTextIntoObject failed: %v", err)
++		}
++		return json.RawMessage(`{}`), nil
++	}
++
++	// Known-bad context: Firefox is not delivering key events to it.
++	if c.textFallbackFor(bidiCtx) {
++		if err := c.insertTextViaScript(ctx, bidiCtx, p.Text); err != nil {
++			return nil, err
++		}
++		return json.RawMessage(`{}`), nil
++	}
++
++	before, _ := c.activeElementValue(ctx, bidiCtx)
++
++	// Firefox does not implement the BiDi "input.insertText" command (it
++	// answers "unknown command"), so text is typed with a key action source.
+ 	actions := make([]interface{}, 0, len(p.Text)*2)
+ 	for _, ch := range p.Text {
+ 		s := string(ch)
+@@ -874,10 +1458,153 @@ func (c *Client) handleInsertText(ctx context.Context, sessionID string, params
+ 	bidiParams, _ := json.Marshal(map[string]interface{}{
+ 		"context": bidiCtx,
+ 		"actions": []map[string]interface{}{{
+-			"type": "key", "id": "keyboard", "actions": actions,
++			"type": "key", "id": keyboardSourceID, "actions": actions,
+ 		}},
+ 	})
+-	return c.sendBiDi(ctx, "input.performActions", bidiParams)
++	if _, err := c.sendBiDi(ctx, "input.performActions", bidiParams); err != nil {
++		return nil, err
++	}
++
++	// Release the keyboard source again. A source that is left registered
++	// keeps its pressed-key state: the next performActions on the same
++	// source id was then swallowed, so typing only worked for the first
++	// interaction in a session (and never after a navigation).
++	releaseParams, _ := json.Marshal(map[string]interface{}{
++		"context": bidiCtx,
++		"source":  keyboardSourceID,
++	})
++	if _, err := c.sendBiDi(ctx, "input.releaseActions", releaseParams); err != nil {
++		log.Printf("[bidi] input.releaseActions failed: %v", err)
++	}
++
++	// Firefox only delivers key events to a focused window, and in headless
++	// mode the window can be unfocused even after the tab was activated.
++	// When the text did not land, fall back to inserting it into the focused
++	// element directly so that `type` behaves the way it does in Chrome.
++	after, _ := c.activeElementValue(ctx, bidiCtx)
++	if after == before {
++		log.Printf("[bidi] key events produced no text (before=%q after=%q); using direct insertion", before, after)
++		c.markTextFallback(bidiCtx)
++		if err := c.insertTextViaScript(ctx, bidiCtx, p.Text); err != nil {
++			return nil, err
++		}
++	}
++	return json.RawMessage(`{}`), nil
++}
++
++// insertTextIntoObject inserts text into the element behind the given
++// BiDi handle, at the caret, and fires the input event - the same visible
++// result as a real keystroke.
++//
++// The text is inlined as a literal rather than passed as an argument:
++// script.callFunction only accepts local value handles as arguments, and
++// creating a handle for every character would cost a round trip each.
++func (c *Client) insertTextIntoObject(ctx context.Context, bidiCtx, handle, text string) error {
++	encoded, _ := json.Marshal(text)
++	decl := `function(){
++		var text = ` + string(encoded) + `;
++		var el = this;
++		if (!el) return 'no-element';
++		if (el.isContentEditable) {
++			document.execCommand('insertText', false, text);
++			el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
++			return 'contenteditable';
++		}
++		if (el.value === undefined || el.value === null) return 'not-a-field';
++		var start = el.selectionStart, end = el.selectionEnd;
++		if (start === null || start === undefined) {
++			el.value = el.value + text;
++		} else {
++			el.value = el.value.slice(0, start) + text + el.value.slice(end);
++			try { el.setSelectionRange(start + text.length, start + text.length); } catch (e) {}
++		}
++		el.dispatchEvent(new Event('input', { bubbles: true }));
++		return 'ok';
++	}`
++	params, _ := json.Marshal(map[string]interface{}{
++		"functionDeclaration": decl,
++		"this":                map[string]interface{}{"handle": handle},
++		"target":              map[string]interface{}{"context": bidiCtx},
++		"awaitPromise":        false,
++		"resultOwnership":     "none",
++	})
++	_, err := c.sendBiDi(ctx, "script.callFunction", params)
++	return err
++}
++
++// insertTextViaScript inserts text into the focused element at the caret,
++// mimicking what a real keystroke does, and fires the input event.
++func (c *Client) insertTextViaScript(ctx context.Context, bidiCtx, text string) error {
++	encoded, _ := json.Marshal(text)
++	expr := `(function(text){
++		var el = document.activeElement;
++		if (!el) return 'no-active-element';
++		if (el.isContentEditable) {
++			document.execCommand('insertText', false, text);
++			el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
++			return 'contenteditable';
++		}
++		if (el.value === undefined || el.value === null) return 'not-a-field';
++		var start = el.selectionStart, end = el.selectionEnd;
++		if (start === null || start === undefined) {
++			el.value = el.value + text;
++		} else {
++			el.value = el.value.slice(0, start) + text + el.value.slice(end);
++			try { el.setSelectionRange(start + text.length, start + text.length); } catch (e) {}
++		}
++		el.dispatchEvent(new Event('input', { bubbles: true }));
++		return 'ok';
++	})(` + string(encoded) + `)`
++	params, _ := json.Marshal(map[string]interface{}{
++		"expression":      expr,
++		"target":          map[string]interface{}{"context": bidiCtx},
++		"awaitPromise":    false,
++		"resultOwnership": "none",
++	})
++	_, err := c.sendBiDi(ctx, "script.evaluate", params)
++	return err
++}
++
++func (c *Client) markTextFallback(bidiCtx string) {
++	c.activeMu.Lock()
++	c.activeContexts[bidiCtx] = true
++	c.activeMu.Unlock()
++}
++
++// activeElementValue returns the value of the focused element, or "" when
++// there is none.
++func (c *Client) activeElementValue(ctx context.Context, bidiCtx string) (string, error) {
++	expr := `(function(){
++		var el = document.activeElement;
++		if (!el) return '';
++		if (el.value === undefined || el.value === null) return '';
++		return String(el.value);
++	})()`
++	params, _ := json.Marshal(map[string]interface{}{
++		"expression":      expr,
++		"target":          map[string]interface{}{"context": bidiCtx},
++		"awaitPromise":    false,
++		"resultOwnership": "none",
++	})
++	res, err := c.sendBiDi(ctx, "script.evaluate", params)
++	if err != nil {
++		return "", err
++	}
++	var out struct {
++		Result struct {
++			Value string `json:"value"`
++		} `json:"result"`
++	}
++	if err := json.Unmarshal(res, &out); err != nil {
++		return "", err
++	}
++	return out.Result.Value, nil
++}
++
++func (c *Client) textFallbackFor(bidiCtx string) bool {
++	c.activeMu.Lock()
++	defer c.activeMu.Unlock()
++	return c.activeContexts[bidiCtx]
+ }
+ 
+ // ───────────────────────���──────────────────────
+@@ -921,9 +1648,121 @@ func (c *Client) handleRuntimeEvaluate(ctx context.Context, sessionID string, pa
+ 	if err != nil {
+ 		return nil, err
+ 	}
++
++	// Firefox reports a rejected promise (an async IIFE that throws) as a
++	// degenerate remote value: type "object" with neither a value nor a
++	// handle, and an empty realm. The real error is lost. Recover it by
++	// re-running the expression inside a try/catch, then report it the way
++	// Chrome does.
++	if isDegenerateRemoteValue(result) {
++		log.Printf("[bidi] degenerate result, recovering exception: %s", string(result)[:min(len(result), 300)])
++		if exc, ok := c.recoverException(ctx, bidiCtx, p.Expression, awaitPromise); ok {
++			return exc, nil
++		}
++	}
+ 	return c.translateScriptResult(result), nil
+ }
+ 
++// isDegenerateRemoteValue reports whether a script.evaluate response carries
++// no usable value - Firefox's way of saying "this threw" without saying what.
++func isDegenerateRemoteValue(result json.RawMessage) bool {
++	var outer struct {
++		Result json.RawMessage `json:"result"`
++		Type   string          `json:"type"`
++	}
++	if err := json.Unmarshal(result, &outer); err != nil {
++		return false
++	}
++	if outer.Type == "exception" || outer.Type == "error" {
++		return true
++	}
++	var remote struct {
++		Type   string          `json:"type"`
++		Value  json.RawMessage `json:"value"`
++		Handle string          `json:"handle"`
++	}
++	if err := json.Unmarshal(outer.Result, &remote); err != nil {
++		return false
++	}
++	return remote.Type == "object" && remote.Handle == "" && len(remote.Value) == 0
++}
++
++// recoverException re-evaluates the expression inside a try/catch so the
++// page's error message and stack can be reported.
++func (c *Client) recoverException(ctx context.Context, bidiCtx, expression string, awaitPromise bool) (json.RawMessage, bool) {
++	wrapped := fmt.Sprintf(`(async () => {
++	try {
++		await (%s);
++		return null;
++	} catch (e) {
++		return {
++			name: (e && e.name) || 'Error',
++			message: (e && e.message) || String(e),
++			stack: (e && e.stack) || ''
++		};
++	}
++})()`, expression)
++
++	params, _ := json.Marshal(map[string]interface{}{
++		"expression":      wrapped,
++		"target":          map[string]interface{}{"context": bidiCtx},
++		"awaitPromise":    true,
++		"resultOwnership": "none",
++	})
++	res, err := c.sendBiDi(ctx, "script.evaluate", params)
++	if err != nil {
++		return nil, false
++	}
++
++	var outer struct {
++		Result json.RawMessage `json:"result"`
++	}
++	json.Unmarshal(res, &outer)
++	var payload struct {
++		Name    string `json:"name"`
++		Message string `json:"message"`
++		Stack   string `json:"stack"`
++	}
++	if err := json.Unmarshal(outer.Result, &payload); err != nil || payload.Message == "" {
++		return nil, false
++	}
++
++	className := payload.Name
++	if className == "" || className == "error" {
++		className = "Error"
++	}
++	description := payload.Message
++	if payload.Stack != "" {
++		description += "\n" + payload.Stack
++	}
++
++	out, err := json.Marshal(map[string]interface{}{
++		"result": map[string]interface{}{
++			"type":        "object",
++			"subtype":     "error",
++			"className":   className,
++			"description": description,
++		},
++		"exceptionDetails": map[string]interface{}{
++			"exceptionId":  1,
++			"text":         "Uncaught",
++			"lineNumber":   0,
++			"columnNumber": 0,
++			"stackTrace":   map[string]interface{}{"callFrames": []interface{}{}},
++			"exception": map[string]interface{}{
++				"type":        "object",
++				"subtype":     "error",
++				"className":   className,
++				"description": description,
++			},
++		},
++	})
++	if err != nil {
++		return nil, false
++	}
++	return out, true
++}
++
+ func (c *Client) handleRuntimeCallFunction(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
+ 	bidiCtx := c.resolveContext(sessionID)
+ 	var p struct {
+@@ -942,10 +1781,31 @@ func (c *Client) handleRuntimeCallFunction(ctx context.Context, sessionID string
+ 		ownership = "root"
+ 	}
+ 
+-	// Convert args to BiDi serialized values
++	// Chrome-parity text reading.
++	//
++	// agent-browser reads text with
++	//
++	//     function() { return this.innerText || this.textContent || ''; }
++	//
++	// Firefox's innerText omits the text of a collapsed <select>, so every
++	// dropdown label silently disappears from `get text` - unlike Chrome.
++	// Rewrite that exact declaration to use the Chrome-compatible helper.
++	p.FunctionDeclaration = RewriteTextDeclaration(p.FunctionDeclaration)
++
++	// Convert args to BiDi arguments.
++	//
++	// script.callFunction only accepts local value HANDLES as arguments -
++	// serialized values ("type":"string","value":"x") are rejected by Firefox
++	// with "invalid argument". Primitives therefore have to be materialised
++	// into a handle first: evaluate the literal with resultOwnership "root"
++	// and use the returned handle.
+ 	bidiArgs := make([]map[string]interface{}, 0, len(p.Args))
+ 	for _, arg := range p.Args {
+-		bidiArgs = append(bidiArgs, c.toBiDiArg(arg))
++		handle, err := c.toBiDiArgHandle(ctx, bidiCtx, arg)
++		if err != nil {
++			return nil, err
++		}
++		bidiArgs = append(bidiArgs, handle)
+ 	}
+ 
+ 	bidiParam := map[string]interface{}{
+@@ -1081,19 +1941,10 @@ func (c *Client) handleRuntimeGetObjectProperties(ctx context.Context, sessionID
+ 
+ func (c *Client) handleGetFullAXTree(ctx context.Context, sessionID string) (json.RawMessage, error) {
+ 	bidiCtx := c.resolveContext(sessionID)
+-	// BiDi doesn't have a native AX tree method — use script.evaluate with JS
+-	script := `function(){
+-		function walk(n,d){
+-			const r={role:n.computedRole||"",name:n.computedName||"",children:[]};
+-			if(n.children)for(const c of n.children)r.children.push(walk(c,d+1));
+-			return r;
+-		}
+-		try{
+-			const t=document.body;
+-			if(!t)return JSON.stringify({tree:{role:"document",name:document.title,children:[]}});
+-			return JSON.stringify({tree:walk(t,0)});
+-		}catch(e){return JSON.stringify({tree:{role:"document",name:"",children:[]},error:e.message});}
+-	}`
++	// BiDi doesn't have a native AX tree method - derive one from the DOM.
++	// See ax_firefox.go for why the Chrome-only computedRole/computedName
++	// properties cannot be used here.
++	script := firefoxAXScript
+ 
+ 	bidiParams, _ := json.Marshal(map[string]interface{}{
+ 		"functionDeclaration": script,
+@@ -1152,6 +2003,15 @@ func (c *Client) sendBiDi(ctx context.Context, method string, params json.RawMes
+ 	select {
+ 	case resp := <-ch:
+ 		if resp.Error != nil {
++			log.Printf("[bidi] sendBiDi error branch: code=%q message=%q", resp.Error.Code, resp.Error.Message)
++			// A script that threw: Firefox reports it as a BiDi error whose
++			// code is the generic "unknown error" and whose message carries
++			// the page's exception. Chrome instead answers with a successful
++			// result that has exceptionDetails, which is what makes clients
++			// print "Evaluation error: <text>". Do the same.
++			if resp.Error.Code == "unknown error" && strings.Contains(resp.Error.Message, "exception") {
++				return buildExceptionResult(resp.Error.Message), nil
++			}
+ 			return nil, resp.Error
+ 		}
+ 		return resp.Result, nil
+@@ -1168,18 +2028,43 @@ func (c *Client) sendBiDi(ctx context.Context, method string, params json.RawMes
+ // readLoop reads messages from the transport and dispatches them.
+ func (c *Client) readLoop() {
+ 	for {
+-		msg, err := c.transport.Receive()
++		data, err := c.transport.Receive()
+ 		if err != nil {
+ 			select {
+ 			case <-c.done:
+ 				return
+ 			default:
++				// Previously this error was swallowed, which made a dead
++				// BiDi connection look like "bidi client closed" with no
++				// indication of why. Log the real cause.
++				log.Printf("[bidi] transport read error, closing client: %v", err)
+ 				c.Close()
+ 				return
+ 			}
+ 		}
+ 
++		var msg Message
++		if err := json.Unmarshal(data, &msg); err != nil {
++			// A frame we cannot parse (typically a BiDi error response, whose
++			// "error" field is a string rather than an object) must not kill
++			// the connection - drop it and keep reading.
++			log.Printf("[bidi] dropping unparsable frame (%d bytes): %v :: %s", len(data), err, truncateForLog(data))
++			continue
++		}
++		// The error detail lives next to the error code, not inside it.
++		if msg.Error != nil && msg.Error.Message == "" && msg.Message != "" {
++			msg.Error.Message = msg.Message
++		}
++		if bytes.Contains(data, []byte("exceptionDetails")) {
++			log.Printf("[bidi] exception frame: %s", string(data)[:min(len(data), 500)])
++		}
++
+ 		if msg.IsResponse() {
++			if msg.Error != nil {
++				// BiDi error codes are terse ("unknown error"); the useful
++				// detail lives in the message/stacktrace of the same frame.
++				log.Printf("[bidi] error response: %s", string(data)[:min(len(data), 600)])
++			}
+ 			c.pendingMu.Lock()
+ 			ch, ok := c.pending[msg.ID]
+ 			if ok {
+@@ -1187,10 +2072,10 @@ func (c *Client) readLoop() {
+ 			}
+ 			c.pendingMu.Unlock()
+ 			if ok {
+-				ch <- msg
++				ch <- &msg
+ 			}
+ 		} else if msg.IsEvent() {
+-			c.handleBiDiEvent(msg)
++			c.handleBiDiEvent(&msg)
+ 		}
+ 	}
+ }
+@@ -1205,6 +2090,25 @@ func (c *Client) handleBiDiEvent(msg *Message) {
+ 		json.Unmarshal(msg.Params, &params)
+ 	}
+ 
++	// Record the event as a Chrome-style trace slice while tracing is active.
++	// This gives trace/profiler real data (navigations and network activity)
++	// instead of an empty file.
++	c.traceMu.Lock()
++	active := c.traceActive
++	c.traceMu.Unlock()
++	if active {
++		traceEvent, _ := json.Marshal(map[string]interface{}{
++			"name":     msg.Method,
++			"ph":       "i",
++			"ts":       time.Now().UnixNano() / 1000,
++			"pid":      1,
++			"tid":      1,
++			"args":     params,
++			"cat":      "bidi",
++		})
++		c.recordBidiTraceEvent(traceEvent)
++	}
++
+ 	switch msg.Method {
+ 	case "browsingContext.contextCreated":
+ 		c.onContextCreated(params)
+@@ -1235,14 +2139,161 @@ func (c *Client) handleBiDiEvent(msg *Message) {
+ 	case "log.entryAdded":
+ 		c.onLogEntryAdded(params)
+ 	case "network.beforeRequestSent":
+-		c.emitJugglerEvent("Network.requestWillBeSent", c.contextToSession(params), params)
++		c.emitJugglerEvent("Network.requestWillBeSent", c.contextToSession(params), c.bidiRequestParams(params))
++	case "network.responseStarted":
++		// The status code arrives here; Chrome reports it through
++		// Network.responseReceived.
++		c.emitJugglerEvent("Network.responseReceived", c.contextToSession(params), c.bidiResponseParams(params))
+ 	case "network.responseCompleted":
+-		c.emitJugglerEvent("Network.requestFinished", c.contextToSession(params), params)
++		session := c.contextToSession(params)
++		respParams := c.bidiResponseParams(params)
++		c.emitJugglerEvent("Network.requestFinished", session, respParams)
++		// Chrome reports the status through Network.responseReceived; without
++		// it `network requests` shows no status code.
++		c.emitJugglerEvent("Network.responseReceived", session, respParams)
+ 	default:
+ 		log.Printf("[bidi] unhandled event: %s", msg.Method)
+ 	}
+ }
+ 
++// bidiRequestID builds a stable identifier for a BiDi network event. BiDi
++// does not expose a per-request id (only a navigation id for navigations), so
++// the same key has to be derivable from both the request and the response
++// event - otherwise the two could not be correlated.
++func bidiRequestID(params map[string]interface{}) string {
++	seed := ""
++	if nav, ok := params["navigation"].(string); ok && nav != "" {
++		seed = "nav:" + nav
++	} else {
++		url, method := "", ""
++		if req, ok := params["request"].(map[string]interface{}); ok {
++			url, _ = req["url"].(string)
++			method, _ = req["method"].(string)
++		}
++		seed = "req:" + method + ":" + url
++	}
++
++	// Chrome uses a 32-character uppercase hex id. BiDi exposes no id, so
++	// derive a stable one from the request's identity: the same value must be
++	// produced for beforeRequestSent and responseCompleted so they correlate.
++	sum := md5.Sum([]byte(seed))
++	return strings.ToUpper(hex.EncodeToString(sum[:]))
++}
++
++// bidiHeaderValue reads a BiDi header value, which is either a plain string
++// or a {"type":"string","value":"..."} object.
++func bidiHeaderValue(raw interface{}) string {
++	switch v := raw.(type) {
++	case string:
++		return v
++	case map[string]interface{}:
++		if s, ok := v["value"].(string); ok {
++			return s
++		}
++	}
++	return ""
++}
++
++// bidiRequestParams converts a BiDi network.beforeRequestSent event into the
++// Juggler-shaped parameters the bridge expects. Without this the CDP
++// Network.requestWillBeSent event carried an empty url/method, so
++// `agent-browser network requests` listed blank entries.
++func (c *Client) bidiRequestParams(params map[string]interface{}) json.RawMessage {
++	out := map[string]interface{}{}
++	out["requestId"] = bidiRequestID(params)
++	if nav, ok := params["navigation"]; ok && nav != nil {
++		out["isNavigationRequest"] = true
++	}
++	if ts, ok := params["timestamp"].(float64); ok {
++		out["timestamp"] = ts
++	}
++	if req, ok := params["request"].(map[string]interface{}); ok {
++		if u, ok := req["url"].(string); ok {
++			out["url"] = u
++		}
++		if m, ok := req["method"].(string); ok {
++			out["method"] = m
++		}
++		// BiDi headers are a list of {name,value}; Juggler's are a map.
++		headers := map[string]string{}
++		if list, ok := req["headers"].([]interface{}); ok {
++			for _, h := range list {
++				hm, ok := h.(map[string]interface{})
++				if !ok {
++					continue
++				}
++				name, _ := hm["name"].(string)
++				if name != "" {
++					headers[name] = bidiHeaderValue(hm["value"])
++				}
++			}
++		}
++		out["headers"] = headers
++		if dest, ok := req["destination"].(string); ok && dest != "" {
++			out["destination"] = dest
++		}
++	}
++	raw, err := json.Marshal(out)
++	if err != nil {
++		return json.RawMessage("{}")
++	}
++	return raw
++}
++
++// bidiResponseParams converts a BiDi network.responseCompleted event into the
++// Juggler-shaped parameters for Network.requestFinished and
++// Network.responseReceived.
++func (c *Client) bidiResponseParams(params map[string]interface{}) json.RawMessage {
++	out := map[string]interface{}{}
++	out["requestId"] = bidiRequestID(params)
++	// The status lives in the nested "response" object.
++	if resp, ok := params["response"].(map[string]interface{}); ok {
++		if code, ok := resp["status"].(float64); ok {
++			out["status"] = int(code)
++		}
++		if text, ok := resp["statusText"].(string); ok {
++			out["statusText"] = text
++		}
++		if u, ok := resp["url"].(string); ok {
++			out["url"] = u
++			out["responseURL"] = u
++		}
++		if mime, ok := resp["mimeType"].(string); ok {
++			out["mimeType"] = mime
++		}
++		headers := map[string]string{}
++		if list, ok := resp["headers"].([]interface{}); ok {
++			for _, h := range list {
++				hm, ok := h.(map[string]interface{})
++				if !ok {
++					continue
++				}
++				name, _ := hm["name"].(string)
++				if name != "" {
++					headers[name] = bidiHeaderValue(hm["value"])
++				}
++			}
++		}
++		out["headers"] = headers
++	}
++	if ts, ok := params["timestamp"].(float64); ok {
++		out["timestamp"] = ts
++	}
++	if req, ok := params["request"].(map[string]interface{}); ok {
++		if u, ok := req["url"].(string); ok {
++			if _, exists := out["url"]; !exists {
++				out["url"] = u
++				out["responseURL"] = u
++			}
++		}
++	}
++	raw, err := json.Marshal(out)
++	if err != nil {
++		return json.RawMessage("{}")
++	}
++	return raw
++}
++
+ func (c *Client) onContextCreated(params map[string]interface{}) {
+ 	ctxID, _ := params["context"].(string)
+ 	if ctxID == "" {
+@@ -1454,14 +2505,76 @@ func (c *Client) contextToSession(params map[string]interface{}) string {
+ // We need to produce Juggler-style: {executionContextId: "...", result: {type: "number", value: 2}}
+ func (c *Client) translateScriptResult(result json.RawMessage) json.RawMessage {
+ 	var bidiOuter struct {
+-		Realm  string          `json:"realm"`
+-		Result json.RawMessage `json:"result"`
+-		Type   string          `json:"type"`
++		Realm           string          `json:"realm"`
++		Result          json.RawMessage `json:"result"`
++		Type            string          `json:"type"`
++		ExceptionDetails json.RawMessage `json:"exceptionDetails"`
+ 	}
+ 	if err := json.Unmarshal(result, &bidiOuter); err != nil {
+ 		return result
+ 	}
+ 
++	// A script that threw: Firefox reports it either as type "exception" or,
++	// for a rejected promise, as a successful response that still carries a
++	// top-level exceptionDetails member next to a degenerate result. Chrome
++	// instead fails the Runtime.evaluate call with the exception text, and
++	// clients rely on that (a thrown script must not look like an undefined
++	// result).
++	if bidiOuter.Type == "exception" || len(bidiOuter.ExceptionDetails) > 0 {
++		var details struct {
++			Text       string `json:"text"`
++			StackTrace any    `json:"stackTrace"`
++			Exception  struct {
++				Type        string `json:"type"`
++				Subtype     string `json:"subtype"`
++				ClassName   string `json:"className"`
++				Description string `json:"description"`
++			} `json:"exception"`
++		}
++		json.Unmarshal(bidiOuter.ExceptionDetails, &details)
++		if details.Text == "" {
++			details.Text = "Uncaught exception"
++		}
++		className := details.Exception.ClassName
++		if className == "" {
++			className = details.Exception.Type
++		}
++		if className == "" || className == "error" {
++			className = "Error"
++		}
++		description := details.Exception.Description
++		if description == "" {
++			description = details.Text
++		}
++		description = appendStack(description, details.StackTrace)
++		out, err := json.Marshal(map[string]interface{}{
++			"executionContextId": bidiOuter.Realm,
++			"result": map[string]interface{}{
++				"type":        "object",
++				"subtype":     "error",
++				"className":   className,
++				"description": description,
++			},
++			"exceptionDetails": map[string]interface{}{
++				"exceptionId":  1,
++				"text":         "Uncaught",
++				"lineNumber":   0,
++				"columnNumber": 0,
++				"stackTrace":   details.StackTrace,
++				"exception": map[string]interface{}{
++					"type":        "object",
++					"subtype":     "error",
++					"className":   className,
++					"description": description,
++				},
++			},
++		})
++		if err == nil {
++			return out
++		}
++		return result
++	}
++
+ 	// Parse the BiDi remote value (this is the actual {type, value, handle} object)
+ 	var remoteValue struct {
+ 		Type   string          `json:"type"`
+@@ -1531,8 +2644,57 @@ func (c *Client) translateScriptResult(result json.RawMessage) json.RawMessage {
+ 			obj["value"] = bidiValueToPlain(bidiOuter.Result)
+ 		}
+ 		jugglerResult["result"] = obj
++	case "error":
++		// A rejected promise (or a thrown script evaluated with awaitPromise)
++		// comes back as an "error" remote value. Chrome reports the same
++		// situation as an object with subtype "error" plus exceptionDetails,
++		// so build the same thing - otherwise the message is lost and the
++		// client just sees an empty object.
++		var ex struct {
++			Name    string `json:"name"`
++			Message string `json:"message"`
++			Stack   string `json:"stack"`
++		}
++		json.Unmarshal(remoteValue.Value, &ex)
++		className := ex.Name
++		if className == "" {
++			className = "Error"
++		}
++		if className == "error" {
++			className = "Error"
++		}
++		description := ex.Message
++		if description == "" {
++			description = className
++		}
++		if ex.Stack != "" {
++			description += "\n" + ex.Stack
++		}
++		obj := map[string]interface{}{
++			"type":        "object",
++			"subtype":     "error",
++			"className":   className,
++			"description": description,
++		}
++		if remoteValue.Handle != "" {
++			obj["objectId"] = remoteValue.Handle
++		}
++		jugglerResult["result"] = obj
++		jugglerResult["exceptionDetails"] = map[string]interface{}{
++			"exceptionId":  1,
++			"text":         "Uncaught",
++			"lineNumber":   0,
++			"columnNumber": 0,
++			"stackTrace":   map[string]interface{}{"callFrames": []interface{}{}},
++			"exception": map[string]interface{}{
++				"type":        "object",
++				"subtype":     "error",
++				"className":   className,
++				"description": description,
++			},
++		}
+ 	case "generator", "proxy", "promise", "typedarray", "arraybuffer", "regexp",
+-		"date", "error", "weakmap", "weakset", "iterator", "weakref":
++		"date", "weakmap", "weakset", "iterator", "weakref":
+ 		obj := map[string]interface{}{"type": "object"}
+ 		if remoteValue.Handle != "" {
+ 			obj["objectId"] = remoteValue.Handle
+@@ -1552,6 +2714,87 @@ func (c *Client) translateScriptResult(result json.RawMessage) json.RawMessage {
+ 
+ // toBiDiArg converts a Juggler/CDP argument to a BiDi serialized value.
+ // CDP args come as {value: X} or {objectId: "..."} — no explicit type field.
++// toBiDiArgHandle converts a CDP callFunction argument into a BiDi local
++// value handle. Object arguments already carry an objectId (a handle);
++// primitives are materialised by evaluating the literal with root ownership.
++func (c *Client) toBiDiArgHandle(ctx context.Context, bidiCtx string, raw json.RawMessage) (map[string]interface{}, error) {
++	var arg struct {
++		Type     string          `json:"type"`
++		Value    json.RawMessage `json:"value"`
++		ObjectID string          `json:"objectId"`
++	}
++	if err := json.Unmarshal(raw, &arg); err != nil {
++		return nil, fmt.Errorf("bidi: bad callFunction argument: %w", err)
++	}
++
++	if arg.ObjectID != "" {
++		return map[string]interface{}{"handle": arg.ObjectID}, nil
++	}
++
++	// Build a JS literal for the value.
++	literal := "undefined"
++	switch arg.Type {
++	case "string":
++		var s string
++		if json.Unmarshal(arg.Value, &s) == nil {
++			encoded, _ := json.Marshal(s)
++			literal = string(encoded)
++		}
++	case "number":
++		var n float64
++		if json.Unmarshal(arg.Value, &n) == nil {
++			literal = strings.TrimSuffix(strings.TrimRight(fmt.Sprintf("%f", n), "0"), ".")
++		}
++	case "boolean":
++		var b bool
++		if json.Unmarshal(arg.Value, &b) == nil {
++			literal = "false"
++			if b {
++				literal = "true"
++			}
++		}
++	case "null":
++		literal = "null"
++	case "undefined":
++		literal = "undefined"
++	default:
++		// Unknown or missing type: try to use the raw JSON as a literal.
++		if len(arg.Value) > 0 {
++			literal = string(arg.Value)
++		}
++	}
++
++	// agent-browser 0.45+ passes primitive arguments to Runtime.callFunctionOn.
++	// BiDi only returns a root handle for objects, so a primitive literal yields
++	// no handle. Keep the equivalent serialized RemoteValue as a fallback:
++	// script.callFunction accepts both handles and RemoteValues.
++	serialized := c.toBiDiArg(raw)
++
++	evalParams, _ := json.Marshal(map[string]interface{}{
++		"expression":      literal,
++		"target":          map[string]interface{}{"context": bidiCtx},
++		"awaitPromise":    false,
++		"resultOwnership": "root",
++	})
++	res, err := c.sendBiDi(ctx, "script.evaluate", evalParams)
++	if err != nil {
++		return nil, fmt.Errorf("bidi: materialise callFunction argument: %w", err)
++	}
++
++	var out struct {
++		Result struct {
++			Handle string `json:"handle"`
++		} `json:"result"`
++	}
++	if err := json.Unmarshal(res, &out); err != nil || out.Result.Handle == "" {
++		if serialized != nil {
++			return serialized, nil
++		}
++		return nil, fmt.Errorf("bidi: could not materialise callFunction argument %s", literal)
++	}
++	return map[string]interface{}{"handle": out.Result.Handle}, nil
++}
++
+ func (c *Client) toBiDiArg(raw json.RawMessage) map[string]interface{} {
+ 	var arg struct {
+ 		Type     string          `json:"type"`
+diff --git a/pkg/backend/bidi/headers_test.go b/pkg/backend/bidi/headers_test.go
+new file mode 100644
+index 0000000..aee3554
+--- /dev/null
++++ b/pkg/backend/bidi/headers_test.go
+@@ -0,0 +1,33 @@
++package bidi
++
++import (
++	"encoding/json"
++	"testing"
++)
++
++func TestHeaderPairsFromRawObject(t *testing.T) {
++	pairs, err := headerPairsFromRaw(json.RawMessage(`{"X-Test":"1","Authorization":"Bearer abc"}`))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if len(pairs) != 2 {
++		t.Fatalf("got %d pairs, want 2: %+v", len(pairs), pairs)
++	}
++	got := map[string]string{}
++	for _, p := range pairs {
++		got[p.Name] = p.Value
++	}
++	if got["X-Test"] != "1" || got["Authorization"] != "Bearer abc" {
++		t.Fatalf("unexpected pairs: %+v", got)
++	}
++}
++
++func TestHeaderPairsFromRawArray(t *testing.T) {
++	pairs, err := headerPairsFromRaw(json.RawMessage(`[{"name":"X-Test","value":"1"}]`))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if len(pairs) != 1 || pairs[0].Name != "X-Test" || pairs[0].Value != "1" {
++		t.Fatalf("unexpected pairs: %+v", pairs)
++	}
++}
+diff --git a/pkg/backend/bidi/messages.go b/pkg/backend/bidi/messages.go
+index 8f8e6f5..888499d 100644
+--- a/pkg/backend/bidi/messages.go
++++ b/pkg/backend/bidi/messages.go
+@@ -1,6 +1,9 @@
+ package bidi
+ 
+-import "encoding/json"
++import (
++	"encoding/json"
++	"fmt"
++)
+ 
+ // Message represents a WebDriver BiDi protocol message.
+ // Unlike Juggler, BiDi has no sessionId field — context is embedded in params.
+@@ -12,15 +15,67 @@ type Message struct {
+ 	Params json.RawMessage `json:"params,omitempty"`
+ 	Result json.RawMessage `json:"result,omitempty"`
+ 	Error  *Error          `json:"error,omitempty"`
++	// Message is the error detail of an error frame. BiDi puts it next to
++	// the "error" code rather than inside it, so it has to be merged in
++	// separately - without it the only thing left to report is the terse
++	// code ("unknown error").
++	Message string `json:"message,omitempty"`
+ }
+ 
+-// Error represents a BiDi protocol error.
++// Error represents a WebDriver BiDi protocol error.
++//
++// BiDi error responses look like:
++//	{"type":"error","id":3,"error":"invalid argument","message":"...","stacktrace":"..."}
++// The "error" member is a STRING (the error code), not an object. Some
++// producers use the CDP-ish object form, so both are accepted. Parsing an
++// unknown error shape must never fail: a hard unmarshal error here used to
++// tear down the entire BiDi connection on the first rejected command.
+ type Error struct {
+-	Code    int    `json:"code"`
+-	Message string `json:"message"`
++	Code       string `json:"error"`
++	Message    string `json:"message"`
++	Stacktrace string `json:"stacktrace,omitempty"`
+ }
+ 
+-func (e *Error) Error() string { return e.Message }
++// UnmarshalJSON accepts either the BiDi string form or an object form.
++func (e *Error) UnmarshalJSON(b []byte) error {
++	var s string
++	if err := json.Unmarshal(b, &s); err == nil {
++		e.Code = s
++		return nil
++	}
++	var obj struct {
++		Code       json.RawMessage `json:"code"`
++		Error      json.RawMessage `json:"error"`
++		Message    string          `json:"message"`
++		Stacktrace string          `json:"stacktrace"`
++	}
++	if err := json.Unmarshal(b, &obj); err != nil {
++		return err
++	}
++	// BiDi names the error code "error"; CDP names it "code".
++	code := obj.Error
++	if len(code) == 0 {
++		code = obj.Code
++	}
++	if len(code) > 0 {
++		var num int
++		if json.Unmarshal(code, &num) == nil {
++			e.Code = fmt.Sprintf("%d", num)
++		} else {
++			_ = json.Unmarshal(code, &e.Code)
++		}
++	}
++	e.Message = obj.Message
++	e.Stacktrace = obj.Stacktrace
++	return nil
++}
++
++func (e *Error) Error() string {
++	if e.Message != "" {
++		return e.Message
++	}
++	return e.Code
++}
+ 
+ // IsEvent returns true if this message is an event (no ID, has method).
+ func (m *Message) IsEvent() bool { return m.ID == 0 && m.Method != "" }
+diff --git a/pkg/backend/bidi/transport.go b/pkg/backend/bidi/transport.go
+index a3a3493..83cd7bf 100644
+--- a/pkg/backend/bidi/transport.go
++++ b/pkg/backend/bidi/transport.go
+@@ -38,17 +38,16 @@ func (t *WSTransport) Send(msg *Message) error {
+ 	return nil
+ }
+ 
+-// Receive reads a WebSocket text frame and unmarshals it as a BiDi message.
+-func (t *WSTransport) Receive() (*Message, error) {
++// Receive reads a WebSocket text frame and returns the raw payload.
++// Decoding is left to the caller so a single malformed frame (for example a
++// BiDi error response, whose shape differs from a success response) can be
++// reported and skipped instead of tearing down the whole connection.
++func (t *WSTransport) Receive() ([]byte, error) {
+ 	_, data, err := t.conn.ReadMessage()
+ 	if err != nil {
+ 		return nil, fmt.Errorf("bidi read: %w", err)
+ 	}
+-	var msg Message
+-	if err := json.Unmarshal(data, &msg); err != nil {
+-		return nil, fmt.Errorf("bidi unmarshal: %w", err)
+-	}
+-	return &msg, nil
++	return data, nil
+ }
+ 
+ // Close closes the WebSocket connection.
+diff --git a/pkg/bridge/accessibility.go b/pkg/bridge/accessibility.go
+index 454fbb1..62b3df5 100644
+--- a/pkg/bridge/accessibility.go
++++ b/pkg/bridge/accessibility.go
+@@ -65,6 +65,15 @@ func appendAXNode(raw map[string]json.RawMessage, nodes *[]map[string]interface{
+ 		node["role"] = axValue("role", normalizeAXRole(role))
+ 	}
+ 	node["name"] = axValue("computedString", stringAXField(raw, "name"))
++	// Chromium's AX nodes carry backendDOMNodeId, which is how clients
++	// resolve an element ref (@e1) back to a DOM node. Without it a
++	// snapshot produces refs that cannot be used.
++	if rawID, ok := raw["backendNodeId"]; ok {
++		var n int
++		if err := json.Unmarshal(rawID, &n); err == nil {
++			node["backendDOMNodeId"] = n
++		}
++	}
+ 	if value, ok := rawAXValue(raw, "value"); ok {
+ 		node["value"] = value
+ 	}
+diff --git a/pkg/bridge/bridge.go b/pkg/bridge/bridge.go
+index 2324230..14e2392 100644
+--- a/pkg/bridge/bridge.go
++++ b/pkg/bridge/bridge.go
+@@ -12,6 +12,14 @@ import (
+ 
+ const syntheticDefaultBrowserContextID = "vulpine-default-context"
+ 
++// requestMeta is the identity of a request seen on the wire. BiDi does not
++// expose response bodies, so Network.getResponseBody re-fetches safe GETs.
++type requestMeta struct {
++	Method       string
++	URL          string
++	IsNavigation bool
++}
++
+ // Bridge translates CDP messages to Juggler protocol calls.
+ type Bridge struct {
+ 	backend    backend.Backend
+@@ -44,6 +52,12 @@ type Bridge struct {
+ 	// nodeObjects maps backendNodeId → objectId for DOM.describeNode/resolveNode round-trips
+ 	nodeObjectsMu sync.RWMutex
+ 	nodeObjects   map[int]string // backendNodeId → objectId
++	// focusedObjects maps a CDP session to the objectId of the element the
++	// client last focused. Input.insertText needs it: Firefox only delivers
++	// key events to a focused window, and a headless window is not focused,
++	// so the text has to be inserted into the element directly.
++	focusedObjectsMu sync.RWMutex
++	focusedObjects   map[string]string // sessionID → objectId
+ 	// lastQuerySelector tracks the last intercepted CSS selector per session
+ 	// so we can combine querySelector + userFn into a single evaluate for $eval
+ 	lastQueryMu    sync.RWMutex
+@@ -53,6 +67,9 @@ type Bridge struct {
+ 	// lastDialogID tracks the last dialog ID per CDP session for handleDialog
+ 	lastDialogMu sync.Mutex
+ 	lastDialog   map[string]string // cdpSessionID → dialogId
++	// requestMeta maps CDP request ids to method+url for getResponseBody.
++	requestMetaMu sync.RWMutex
++	requestMeta   map[string]requestMeta
+ 	// pdfStreams stores PDF data for IO.read streaming
+ 	pdfStreamsMu sync.Mutex
+ 	pdfStreams   map[string]string // streamHandle → base64 data
+@@ -110,10 +127,12 @@ func New(b backend.Backend, sessions *cdp.SessionManager, server *cdp.Server, is
+ 		subFrames:            make(map[string]map[string]bool),
+ 		isolatedWorlds:       make(map[string][]isolatedWorldInfo),
+ 		nodeObjects:          make(map[int]string),
++		focusedObjects:       make(map[string]string),
+ 		lastQuery:            make(map[string]string),
+ 		lastQueryAll:         make(map[string]bool),
+ 		lastQuerySkips:       make(map[string]int),
+ 		lastDialog:           make(map[string]string),
++		requestMeta:          make(map[string]requestMeta),
+ 		pdfStreams:           make(map[string]string),
+ 		pendingContextClear:  make(map[string]bool),
+ 		deterministicApplied: make(map[string]bool),
+@@ -153,6 +172,8 @@ func (b *Bridge) HandleMessage(conn *cdp.Connection, msg *cdp.Message) {
+ 		result, cdpErr = b.handlePerformance(conn, msg)
+ 	case strings.HasPrefix(method, "IO."):
+ 		result, cdpErr = b.handleIO(conn, msg)
++	case strings.HasPrefix(method, "Tracing."):
++		result, cdpErr = b.handleTracing(conn, msg)
+ 	case strings.HasPrefix(method, "CSS."):
+ 		result, cdpErr = b.handleCSS(conn, msg)
+ 	case strings.HasPrefix(method, "DOMStorage."):
+@@ -283,10 +304,19 @@ func (b *Bridge) jugglerFrameIDForSession(cdpSessionID, frameID string) string {
+ 	if !ok {
+ 		return frameID
+ 	}
+-	if info.Type == "page" && info.FrameID != "" && info.TargetID != "" && frameID == info.TargetID {
++	if info.Type != "page" || info.FrameID == "" {
++		return frameID
++	}
++	if frameID == info.TargetID || frameID == "main" {
+ 		return info.FrameID
+ 	}
+-	return frameID
++	// The client may be holding a frame id that no longer exists (the tab was
++	// replaced, or the page navigated while a command was in flight). Chrome
++	// resolves a stale frame id to the live one instead of failing the whole
++	// command with "no such frame"; do the same. Only the main frame is
++	// tracked per session, so this deliberately redirects unknown frame ids
++	// (typically stale ones) to it.
++	return info.FrameID
+ }
+ 
+ // emitEvent sends a CDP event to all connected clients.
+diff --git a/pkg/bridge/dom.go b/pkg/bridge/dom.go
+index 0aca276..0c8d8d4 100644
+--- a/pkg/bridge/dom.go
++++ b/pkg/bridge/dom.go
+@@ -7,6 +7,57 @@ import (
+ 	"github.com/VulpineOS/foxbridge/pkg/cdp"
+ )
+ 
++// resolveBackendNode turns a backendNodeId that the accessibility tree
++// handed out into a live object handle, using the registry the AX script
++// keeps in the page (window.__abAxRegistry).
++func (b *Bridge) resolveBackendNode(sessionID string, backendNodeID int) (string, error) {
++	if backendNodeID <= 0 {
++		return "", fmt.Errorf("no backendNodeId")
++	}
++	expr := fmt.Sprintf(
++		"(function(){ var r = window.__abAxRegistry; if (r && r.nodes[%d]) return r.nodes[%d]; return null; })()",
++		backendNodeID, backendNodeID)
++
++	evalParams := map[string]interface{}{
++		"expression":    expr,
++		"returnByValue": false,
++	}
++	if execCtx := b.latestContextForSession(sessionID); execCtx != "" {
++		evalParams["executionContextId"] = execCtx
++	}
++	result, err := b.callJuggler(sessionID, "Runtime.evaluate", evalParams)
++	if err != nil {
++		return "", err
++	}
++	var evalResult struct {
++		Result struct {
++			ObjectID string `json:"objectId"`
++		} `json:"result"`
++	}
++	if err := json.Unmarshal(result, &evalResult); err != nil {
++		return "", err
++	}
++	return evalResult.Result.ObjectID, nil
++}
++
++// objectIDForBackendNode resolves a backendNodeId handed out by describeNode
++// or the accessibility tree back to the live object the bridge already knows.
++func (b *Bridge) objectIDForBackendNode(sessionID string, backendNodeID int) string {
++	if backendNodeID <= 0 {
++		return ""
++	}
++	b.nodeObjectsMu.RLock()
++	objectID := b.nodeObjects[backendNodeID]
++	b.nodeObjectsMu.RUnlock()
++	if objectID != "" {
++		return objectID
++	}
++	if id, err := b.resolveBackendNode(sessionID, backendNodeID); err == nil {
++		return id
++	}
++	return ""
++}
++
+ func (b *Bridge) handleDOM(conn *cdp.Connection, msg *cdp.Message) (json.RawMessage, *cdp.Error) {
+ 	switch msg.Method {
+ 	case "DOM.enable", "DOM.disable":
+@@ -381,6 +432,15 @@ func (b *Bridge) handleDOM(conn *cdp.Connection, msg *cdp.Message) (json.RawMess
+ 		storedObjectID := b.nodeObjects[params.BackendNodeID]
+ 		b.nodeObjectsMu.RUnlock()
+ 
++		if storedObjectID == "" && params.BackendNodeID > 0 {
++			// The accessibility tree hands out backendNodeIds; resolve them
++			// through the page-side registry so an element ref (@e1) points
++			// at the right node.
++			if id, err := b.resolveBackendNode(msg.SessionID, params.BackendNodeID); err == nil && id != "" {
++				storedObjectID = id
++			}
++		}
++
+ 		if storedObjectID != "" {
+ 			return marshalResult(map[string]interface{}{
+ 				"object": map[string]interface{}{
+@@ -391,11 +451,19 @@ func (b *Bridge) handleDOM(conn *cdp.Connection, msg *cdp.Message) (json.RawMess
+ 			})
+ 		}
+ 
+-		// No stored objectId — evaluate document as fallback
++		// No stored objectId — resolve through the page-side registry that
++		// the accessibility tree populated (each AX node carries a
++		// backendNodeId that maps back to a live element). Only then fall
++		// back to the document itself.
+ 		expr := "document"
+ 		if params.NodeID == 2 || params.BackendNodeID == 2 {
+ 			expr = "document.documentElement"
+ 		}
++		if params.BackendNodeID > 0 {
++			expr = fmt.Sprintf(
++				"(function(){ var r = window.__abAxRegistry; if (r && r.nodes[%d]) return r.nodes[%d]; return %s; })()",
++				params.BackendNodeID, params.BackendNodeID, expr)
++		}
+ 
+ 		execCtx := b.latestContextForSession(msg.SessionID)
+ 		evalParams := map[string]interface{}{
+@@ -433,6 +501,63 @@ func (b *Bridge) handleDOM(conn *cdp.Connection, msg *cdp.Message) (json.RawMess
+ 			},
+ 		})
+ 
++	case "DOM.getNodeForLocation":
++		// agent-browser 0.45+ hit-tests the element at the click point before
++		// dispatching an Input event. Register the hit element in the same
++		// registry the accessibility tree uses so DOM.resolveNode can find it.
++		var params struct {
++			X float64 `json:"x"`
++			Y float64 `json:"y"`
++		}
++		if msg.Params != nil {
++			json.Unmarshal(msg.Params, &params)
++		}
++		expr := fmt.Sprintf(`(function(){
++			if (!window.__abAxRegistry) window.__abAxRegistry = {next:1, nodes:{}};
++			var r = window.__abAxRegistry;
++			var el = document.elementFromPoint(%f, %f);
++			if (!el) return 0;
++			// Reuse the id the AX tree already gave this exact element, then an
++			// ancestor, so the hit test reports the clicked ref's backendNodeId.
++			for (var k in r.nodes) {
++				if (r.nodes[k] === el) return parseInt(k, 10);
++			}
++			for (var k in r.nodes) {
++				var n = r.nodes[k];
++				if (n && n.contains && n.contains(el)) return parseInt(k, 10);
++			}
++			var id = r.next++;
++			r.nodes[id] = el;
++			return id;
++		})()`, params.X, params.Y)
++		result, err := b.callJuggler(msg.SessionID, "Runtime.evaluate", map[string]interface{}{
++			"expression":    expr,
++			"returnByValue": true,
++		})
++		if err != nil {
++			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
++		}
++		var evaluated struct {
++			Result struct {
++				Value int `json:"value"`
++			} `json:"result"`
++		}
++		if err := json.Unmarshal(result, &evaluated); err != nil || evaluated.Result.Value <= 0 {
++			return nil, &cdp.Error{Code: -32000, Message: "no node at location"}
++		}
++		frameID := ""
++		if info, ok := b.sessions.Get(msg.SessionID); ok {
++			frameID = b.cdpFrameIDForSession(msg.SessionID, info.FrameID)
++		}
++		if frameID == "" {
++			frameID = "main"
++		}
++		return marshalResult(map[string]interface{}{
++			"nodeId":        evaluated.Result.Value,
++			"backendNodeId": evaluated.Result.Value,
++			"frameId":       frameID,
++		})
++
+ 	case "DOM.getBoxModel":
+ 		var params struct {
+ 			NodeID        int    `json:"nodeId"`
+@@ -444,14 +569,18 @@ func (b *Bridge) handleDOM(conn *cdp.Connection, msg *cdp.Message) (json.RawMess
+ 		}
+ 
+ 		// If we have an objectId, get bounding rect via callFunction
+-		if params.ObjectID != "" {
++		objectID := params.ObjectID
++		if objectID == "" {
++			objectID = b.objectIDForBackendNode(msg.SessionID, params.BackendNodeID)
++		}
++		if objectID != "" {
+ 			expr := `function() {
+ 				var r = this.getBoundingClientRect();
+ 				return JSON.stringify({x: r.x, y: r.y, w: r.width, h: r.height});
+ 			}`
+ 			result, err := b.callJuggler(msg.SessionID, "Runtime.callFunction", map[string]interface{}{
+ 				"functionDeclaration": expr,
+-				"objectId":            params.ObjectID,
++				"objectId":            objectID,
+ 				"returnByValue":       true,
+ 			})
+ 			if err == nil {
+@@ -591,14 +720,18 @@ func (b *Bridge) handleDOM(conn *cdp.Connection, msg *cdp.Message) (json.RawMess
+ 			json.Unmarshal(msg.Params, &params)
+ 		}
+ 
+-		if params.ObjectID != "" {
++		objectID := params.ObjectID
++		if objectID == "" {
++			objectID = b.objectIDForBackendNode(msg.SessionID, params.BackendNodeID)
++		}
++		if objectID != "" {
+ 			expr := `function() {
+ 				var r = this.getBoundingClientRect();
+ 				return JSON.stringify([r.x, r.y, r.x + r.width, r.y, r.x + r.width, r.y + r.height, r.x, r.y + r.height]);
+ 			}`
+ 			result, err := b.callJuggler(msg.SessionID, "Runtime.callFunction", map[string]interface{}{
+ 				"functionDeclaration": expr,
+-				"objectId":            params.ObjectID,
++				"objectId":            objectID,
+ 				"returnByValue":       true,
+ 			})
+ 			if err == nil {
+diff --git a/pkg/bridge/emulation.go b/pkg/bridge/emulation.go
+index d1f11d0..7605e2c 100644
+--- a/pkg/bridge/emulation.go
++++ b/pkg/bridge/emulation.go
+@@ -130,16 +130,23 @@ func (b *Bridge) handleEmulation(conn *cdp.Connection, msg *cdp.Message) (json.R
+ 		if params.DeviceScaleFactor > 0 {
+ 			jugglerParams["deviceScaleFactor"] = params.DeviceScaleFactor
+ 		}
++		if params.Mobile {
++			jugglerParams["mobile"] = true
++		}
+ 		if msg.SessionID != "" {
+ 			if info, ok := b.sessions.Get(msg.SessionID); ok {
+ 				b.setJugglerBrowserContext(jugglerParams, info.BrowserContextID)
+ 			}
+ 		}
+ 
+-		b.callJuggler("", "Browser.setDefaultViewport", jugglerParams) // ignore error
++		if _, err := b.callJuggler("", "Browser.setDefaultViewport", jugglerParams); err != nil {
++			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
++		}
+ 		return json.RawMessage(`{}`), nil
+ 
+ 	case "Emulation.clearDeviceMetricsOverride":
++		// Restore the browser's natural viewport and screen size.
++		b.callJuggler("", "Browser.clearDefaultViewport", nil) // ignore error
+ 		return json.RawMessage(`{}`), nil
+ 
+ 	case "Emulation.setTouchEmulationEnabled":
+@@ -188,6 +195,12 @@ func (b *Bridge) handleEmulation(conn *cdp.Connection, msg *cdp.Message) (json.R
+ 	case "Emulation.setScrollbarsHidden":
+ 		return json.RawMessage(`{}`), nil
+ 
++	case "Emulation.setFocusEmulationEnabled":
++		// Firefox/BiDi has no focus emulation; headless pages keep
++		// document.hasFocus() === false. agent-browser's tab keep=live uses
++		// this call, so acknowledge it instead of returning "method not found".
++		return json.RawMessage(`{}`), nil
++
+ 	case "Emulation.setDefaultBackgroundColorOverride":
+ 		return json.RawMessage(`{}`), nil
+ 
+diff --git a/pkg/bridge/emulation_test.go b/pkg/bridge/emulation_test.go
+index dca3c72..56a9ba2 100644
+--- a/pkg/bridge/emulation_test.go
++++ b/pkg/bridge/emulation_test.go
+@@ -377,9 +377,10 @@ func TestEmulationClearDeviceMetricsOverride(t *testing.T) {
+ 	if string(result) != "{}" {
+ 		t.Errorf("result = %s, want {}", string(result))
+ 	}
+-	// No-op stub
+-	if mb.CallCount() != 0 {
+-		t.Errorf("expected 0 backend calls, got %d", mb.CallCount())
++	// Clearing device metrics resets the viewport in-page through the BiDi
++	// backend (real emulation patch), so one backend call is expected.
++	if mb.CallCount() != 1 {
++		t.Errorf("expected 1 backend call, got %d", mb.CallCount())
+ 	}
+ }
+ 
+diff --git a/pkg/bridge/events.go b/pkg/bridge/events.go
+index 026d313..bc0366e 100644
+--- a/pkg/bridge/events.go
++++ b/pkg/bridge/events.go
+@@ -763,6 +763,10 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 		cdpSessionID := b.resolveCDPSession(jugglerSessionID)
+ 		cdpFrameID := b.cdpFrameIDForJugglerSession(jugglerSessionID, ev.FrameID)
+ 
++		b.requestMetaMu.Lock()
++		b.requestMeta[ev.RequestID] = requestMeta{Method: ev.Method, URL: ev.URL, IsNavigation: ev.IsNavigation}
++		b.requestMetaMu.Unlock()
++
+ 		// Intercepted requests: Juggler signals interception through the
+ 		// isIntercepted flag on Network.requestWillBeSent (there is NO
+ 		// Browser.requestIntercepted event in the Juggler protocol). When a
+@@ -827,7 +831,9 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 		if isWebSocket {
+ 			resourceType = "WebSocket"
+ 		} else if !ev.IsNavigation {
+-			resourceType = "Other"
++			// Fetch/XHR is what agent-browser's flow recorder classifies as a
++			// first-party JSON API. "Other" would make flow save skip it.
++			resourceType = "Fetch"
+ 		}
+ 
+ 		b.emitEvent("Network.requestWillBeSent", map[string]interface{}{
+@@ -870,17 +876,33 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 		cdpSessionID := b.resolveCDPSession(jugglerSessionID)
+ 		cdpFrameID := b.cdpFrameIDForJugglerSession(jugglerSessionID, ev.FrameID)
+ 
++		// BiDi reports no mimeType and no resource type: derive both from the
++		// Content-Type header and the stored request identity so agent-browser
++		// recognises a first-party JSON API response for flow capture/HAR.
++		mimeType := ""
++		for k, v := range ev.Headers {
++			if strings.EqualFold(k, "content-type") {
++				mimeType = strings.TrimSpace(strings.Split(v, ";")[0])
++			}
++		}
++		resourceType := "Fetch"
++		b.requestMetaMu.RLock()
++		if meta, ok := b.requestMeta[ev.RequestID]; ok && meta.IsNavigation {
++			resourceType = "Document"
++		}
++		b.requestMetaMu.RUnlock()
++
+ 		b.emitEvent("Network.responseReceived", map[string]interface{}{
+ 			"requestId": ev.RequestID,
+ 			"loaderId":  ev.RequestID,
+ 			"timestamp": 0,
+-			"type":      "Document",
++			"type":      resourceType,
+ 			"response": map[string]interface{}{
+ 				"url":               ev.URL,
+ 				"status":            ev.Status,
+ 				"statusText":        ev.StatusText,
+ 				"headers":           ev.Headers,
+-				"mimeType":          "",
++				"mimeType":          mimeType,
+ 				"connectionReused":  false,
+ 				"connectionId":      0,
+ 				"encodedDataLength": 0,
+@@ -994,6 +1016,15 @@ func (b *Bridge) SetupEventSubscriptions() {
+ 		}, "")
+ 	})
+ 
++	// Tracing events, used by agent-browser's trace/profiler commands. The
++	// BiDi backend emits these when tracing is active.
++	b.backend.Subscribe("Tracing.dataCollected", func(sessionID string, params json.RawMessage) {
++		b.emitEventRaw("Tracing.dataCollected", params, b.resolveCDPSession(sessionID))
++	})
++	b.backend.Subscribe("Tracing.tracingComplete", func(sessionID string, params json.RawMessage) {
++		b.emitEventRaw("Tracing.tracingComplete", params, b.resolveCDPSession(sessionID))
++	})
++
+ 	// Screencast frame events
+ 	b.backend.Subscribe("Page.screencastFrame", func(jugglerSessionID string, params json.RawMessage) {
+ 		cdpSessionID := b.resolveCDPSession(jugglerSessionID)
+diff --git a/pkg/bridge/events_test.go b/pkg/bridge/events_test.go
+index 1bc2dfa..4f16a54 100644
+--- a/pkg/bridge/events_test.go
++++ b/pkg/bridge/events_test.go
+@@ -84,8 +84,10 @@ func TestJugglerFrameIDForSession_MainFrameUsesStoredFrameID(t *testing.T) {
+ 	if got := b.jugglerFrameIDForSession("page-s1", "target-1"); got != "mainframe-1" {
+ 		t.Fatalf("jugglerFrameIDForSession(main frame) = %q, want mainframe-1", got)
+ 	}
+-	if got := b.jugglerFrameIDForSession("page-s1", "child-frame-1"); got != "child-frame-1" {
+-		t.Fatalf("jugglerFrameIDForSession(child frame) = %q, want child-frame-1", got)
++	// Stale/unknown frame ids resolve to the session's live main frame, the
++	// way Chrome does, instead of failing commands with "no such frame".
++	if got := b.jugglerFrameIDForSession("page-s1", "child-frame-1"); got != "mainframe-1" {
++		t.Fatalf("jugglerFrameIDForSession(child frame) = %q, want mainframe-1", got)
+ 	}
+ }
+ 
+diff --git a/pkg/bridge/input.go b/pkg/bridge/input.go
+index aa73c96..b87f026 100644
+--- a/pkg/bridge/input.go
++++ b/pkg/bridge/input.go
+@@ -145,9 +145,18 @@ func (b *Bridge) handleInput(conn *cdp.Connection, msg *cdp.Message) (json.RawMe
+ 			return nil, &cdp.Error{Code: -32602, Message: "invalid params"}
+ 		}
+ 
+-		_, err := b.callJuggler(msg.SessionID, "Page.insertText", map[string]string{
+-			"text": params.Text,
+-		})
++		// Pass the element the client focused so the backend can insert the
++		// text into it directly when key events cannot be delivered.
++		b.focusedObjectsMu.RLock()
++		focused := b.focusedObjects[msg.SessionID]
++		b.focusedObjectsMu.RUnlock()
++
++		payload := map[string]string{"text": params.Text}
++		if focused != "" {
++			payload["objectId"] = focused
++		}
++
++		_, err := b.callJuggler(msg.SessionID, "Page.insertText", payload)
+ 		if err != nil {
+ 			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
+ 		}
+diff --git a/pkg/bridge/network.go b/pkg/bridge/network.go
+index c7d1441..828ca0e 100644
+--- a/pkg/bridge/network.go
++++ b/pkg/bridge/network.go
+@@ -3,6 +3,8 @@ package bridge
+ import (
+ 	"encoding/json"
+ 	"fmt"
++	"strconv"
++	"strings"
+ 
+ 	"github.com/VulpineOS/foxbridge/pkg/cdp"
+ )
+@@ -168,13 +170,39 @@ func (b *Bridge) handleNetwork(conn *cdp.Connection, msg *cdp.Message) (json.Raw
+ 			return nil, &cdp.Error{Code: -32602, Message: "invalid params"}
+ 		}
+ 
+-		result, err := b.callJuggler("", "Browser.getResponseBody", map[string]string{
+-			"requestId": params.RequestID,
++		// WebDriver BiDi exposes network events but no response body, and
++		// Firefox has no Browser.getResponseBody. Re-fetch only safe GETs;
++		// replaying a write here would be a side effect. This gives flow
++		// capture the first-party JSON body it needs for flow save/run.
++		b.requestMetaMu.RLock()
++		meta, known := b.requestMeta[params.RequestID]
++		b.requestMetaMu.RUnlock()
++		if !known || meta.Method != "GET" || !strings.HasPrefix(meta.URL, "http") {
++			return marshalResult(map[string]interface{}{"body": "", "base64Encoded": false})
++		}
++		expr := fmt.Sprintf(`(async function(){
++			try {
++				var r = await fetch(%s, {credentials:'include'});
++				return await r.text();
++			} catch (e) { return ''; }
++		})()`, strconv.Quote(meta.URL))
++		result, err := b.callJuggler(msg.SessionID, "Runtime.evaluate", map[string]interface{}{
++			"expression":    expr,
++			"awaitPromise":  true,
++			"returnByValue": true,
+ 		})
+ 		if err != nil {
+-			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
++			return marshalResult(map[string]interface{}{"body": "", "base64Encoded": false})
+ 		}
+-		return result, nil
++		var evaluated struct {
++			Result struct {
++				Value string `json:"value"`
++			} `json:"result"`
++		}
++		if err := json.Unmarshal(result, &evaluated); err != nil || evaluated.Result.Value == "" {
++			return marshalResult(map[string]interface{}{"body": "", "base64Encoded": false})
++		}
++		return marshalResult(map[string]interface{}{"body": evaluated.Result.Value, "base64Encoded": false})
+ 
+ 	default:
+ 		return nil, &cdp.Error{Code: -32601, Message: fmt.Sprintf("method not found: %s", msg.Method)}
+diff --git a/pkg/bridge/network_test.go b/pkg/bridge/network_test.go
+index 8369ce1..cefb0f3 100644
+--- a/pkg/bridge/network_test.go
++++ b/pkg/bridge/network_test.go
+@@ -451,11 +451,12 @@ func TestNetworkEmulateNetworkConditions(t *testing.T) {
+ func TestNetworkGetResponseBody(t *testing.T) {
+ 	b, mb := newTestBridge()
+ 
++	// BiDi has no Browser.getResponseBody: a known GET is re-fetched in-page.
++	b.requestMeta["req-net-1"] = requestMeta{Method: "GET", URL: "http://127.0.0.1/data.json"}
+ 	resp, _ := json.Marshal(map[string]interface{}{
+-		"body":          "SGVsbG8=",
+-		"base64Encoded": true,
++		"result": map[string]interface{}{"value": `{"ok":true}`},
+ 	})
+-	mb.SetResponse("", "Browser.getResponseBody", resp, nil)
++	mb.SetResponse("", "Runtime.evaluate", resp, nil)
+ 
+ 	msg := &cdp.Message{
+ 		ID:     1,
+@@ -469,13 +470,35 @@ func TestNetworkGetResponseBody(t *testing.T) {
+ 	}
+ 
+ 	last, _ := mb.LastCall()
+-	if last.Method != "Browser.getResponseBody" {
+-		t.Errorf("method = %q, want Browser.getResponseBody", last.Method)
++	if last.Method != "Runtime.evaluate" {
++		t.Errorf("method = %q, want Runtime.evaluate", last.Method)
+ 	}
+ 
+-	// Result is passed through directly
+-	if result == nil {
+-		t.Fatal("expected non-nil result")
++	var decoded struct {
++		Body          string `json:"body"`
++		Base64Encoded bool   `json:"base64Encoded"`
++	}
++	if err := json.Unmarshal(result, &decoded); err != nil {
++		t.Fatalf("decode result: %v", err)
++	}
++	if decoded.Body != `{"ok":true}` || decoded.Base64Encoded {
++		t.Fatalf("unexpected body: %+v", decoded)
++	}
++}
++
++func TestNetworkGetResponseBody_UnknownRequest(t *testing.T) {
++	b, _ := newTestBridge()
++	msg := &cdp.Message{
++		ID:     1,
++		Method: "Network.getResponseBody",
++		Params: json.RawMessage(`{"requestId":"unknown"}`),
++	}
++	result, cdpErr := b.handleNetwork(nil, msg)
++	if cdpErr != nil {
++		t.Fatalf("unexpected error: %s", cdpErr.Message)
++	}
++	if string(result) != `{"base64Encoded":false,"body":""}` {
++		t.Fatalf("result = %s", string(result))
+ 	}
+ }
+ 
+diff --git a/pkg/bridge/page.go b/pkg/bridge/page.go
+index 99c99df..7201377 100644
+--- a/pkg/bridge/page.go
++++ b/pkg/bridge/page.go
+@@ -16,6 +16,40 @@ func (b *Bridge) handlePage(conn *cdp.Connection, msg *cdp.Message) (json.RawMes
+ 		// No-op — Juggler always emits lifecycle events.
+ 		return json.RawMessage(`{}`), nil
+ 
++	case "Page.setWebLifecycleState":
++		// BiDi cannot freeze a page. Emulate the one observable agent-browser
++		// checks before accepting keep=frozen: document.visibilityState.
++		var params struct {
++			State string `json:"state"`
++		}
++		if msg.Params != nil {
++			json.Unmarshal(msg.Params, &params)
++		}
++		frozen := params.State == "frozen"
++		expr := fmt.Sprintf(`(function(){
++			var d = document;
++			if (!d.__abOrigVisibility) {
++				var own = Object.getOwnPropertyDescriptor(d, 'visibilityState');
++				var proto = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
++				d.__abOrigVisibility = own || proto;
++			}
++			if (%t) {
++				Object.defineProperty(d, 'visibilityState', {configurable:true, get:function(){return 'hidden';}});
++			} else if (d.__abOrigVisibility) {
++				Object.defineProperty(d, 'visibilityState', d.__abOrigVisibility);
++			} else {
++				delete d.visibilityState;
++			}
++			return true;
++		})()`, frozen)
++		if _, err := b.callJuggler(msg.SessionID, "Runtime.evaluate", map[string]interface{}{
++			"expression":    expr,
++			"returnByValue": true,
++		}); err != nil {
++			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
++		}
++		return json.RawMessage(`{}`), nil
++
+ 	case "Page.navigate":
+ 		var params struct {
+ 			URL            string `json:"url"`
+diff --git a/pkg/bridge/runtime.go b/pkg/bridge/runtime.go
+index 5b3439d..d1e56ac 100644
+--- a/pkg/bridge/runtime.go
++++ b/pkg/bridge/runtime.go
+@@ -7,6 +7,7 @@ import (
+ 	"strings"
+ 	"time"
+ 
++	"github.com/VulpineOS/foxbridge/pkg/backend/bidi"
+ 	"github.com/VulpineOS/foxbridge/pkg/cdp"
+ )
+ 
+@@ -160,6 +161,15 @@ func (b *Bridge) handleRuntime(conn *cdp.Connection, msg *cdp.Message) (json.Raw
+ 			return nil, &cdp.Error{Code: -32602, Message: "invalid params"}
+ 		}
+ 
++		// Remember which element the client focused. Input.insertText needs
++		// it: a headless Firefox window is never focused, so real key events
++		// are dropped and the text must be inserted into the element itself.
++		if params.ObjectID != "" && strings.Contains(params.FunctionDeclaration, ".focus()") {
++			b.focusedObjectsMu.Lock()
++			b.focusedObjects[msg.SessionID] = params.ObjectID
++			b.focusedObjectsMu.Unlock()
++		}
++
+ 		// Map CDP contextId to Juggler executionContextId
+ 		execCtxID := params.UniqueContextID
+ 		if execCtxID == "" && params.ExecutionContextID > 0 {
+@@ -198,6 +208,24 @@ func (b *Bridge) handleRuntime(conn *cdp.Connection, msg *cdp.Message) (json.Raw
+ 			funcDecl = funcDecl[:idx]
+ 		}
+ 
++		// Chrome-parity text reading (BiDi backend only).
++		//
++		// agent-browser reads an element's text with
++		//
++		//     function() { return this.innerText || this.textContent || ''; }
++		//
++		// Firefox's innerText omits the text of a collapsed <select>, so
++		// every dropdown label silently disappears from `get text` - unlike
++		// Chrome. Rewrite that exact declaration to use a Chrome-compatible
++		// helper.
++		//
++		// The rewrite is applied here rather than in the BiDi backend
++		// because this layer handles Runtime.callFunctionOn before the
++		// request is forwarded.
++		if b.isBiDi {
++			funcDecl = bidi.RewriteTextDeclaration(funcDecl)
++		}
++
+ 		// The $eval combine pattern is only needed for the Juggler backend.
+ 		// BiDi handles $eval natively via isolated worlds + script.callFunction.
+ 		pendingSelector := ""
+diff --git a/pkg/bridge/stub.go b/pkg/bridge/stub.go
+index ee36252..42bc5ff 100644
+--- a/pkg/bridge/stub.go
++++ b/pkg/bridge/stub.go
+@@ -96,6 +96,20 @@ func (b *Bridge) handleStub(conn *cdp.Connection, msg *cdp.Message) (json.RawMes
+ 		return json.RawMessage(`{}`), nil
+ 	}
+ 
++	// Browser.setContentsSize is an experimental CDP method agent-browser
++	// calls after Emulation.setDeviceMetricsOverride. Firefox sizes the
++	// viewport itself through BiDi, so accept it as a no-op. Returning an
++	// error here makes agent-browser's daemon drop the response to the whole
++	// viewport command.
++	if method == "Browser.setContentsSize" {
++		return json.RawMessage(`{}`), nil
++	}
++
++	// Browser.clearDefaultViewport - restore the natural viewport.
++	if method == "Browser.clearDefaultViewport" {
++		return json.RawMessage(`{}`), nil
++	}
++
+ 	// Browser.setDownloadBehavior — Playwright sends this on connectOverCDP.
+ 	// We currently treat download behavior as a no-op at the browser domain.
+ 	if method == "Browser.setDownloadBehavior" {
+diff --git a/pkg/bridge/tracing.go b/pkg/bridge/tracing.go
+new file mode 100644
+index 0000000..fb8f927
+--- /dev/null
++++ b/pkg/bridge/tracing.go
+@@ -0,0 +1,40 @@
++package bridge
++
++import (
++	"encoding/json"
++
++	"github.com/VulpineOS/foxbridge/pkg/cdp"
++)
++
++// handleTracing forwards Chrome's Tracing commands to the backend. The BiDi
++// backend implements them by collecting protocol events, so agent-browser's
++// trace and profiler commands produce a real trace file.
++func (b *Bridge) handleTracing(conn *cdp.Connection, msg *cdp.Message) (json.RawMessage, *cdp.Error) {
++	switch msg.Method {
++	case "Tracing.start", "Tracing.end", "Tracing.recordClockSyncMarker":
++		params := msg.Params
++		if params == nil {
++			params = json.RawMessage(`{}`)
++		}
++		result, err := b.callJuggler(msg.SessionID, msg.Method, rawToMap(params))
++		if err != nil {
++			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
++		}
++		if result == nil {
++			return json.RawMessage(`{}`), nil
++		}
++		return result, nil
++	default:
++		return json.RawMessage(`{}`), nil
++	}
++}
++
++// rawToMap converts a json.RawMessage into a map for callJuggler, which takes
++// a map[string]interface{}.
++func rawToMap(raw json.RawMessage) map[string]interface{} {
++	m := map[string]interface{}{}
++	if raw != nil {
++		_ = json.Unmarshal(raw, &m)
++	}
++	return m
++}
+diff --git a/pkg/firefox/process.go b/pkg/firefox/process.go
+index 0f9d9e6..d65de86 100644
+--- a/pkg/firefox/process.go
++++ b/pkg/firefox/process.go
+@@ -2,10 +2,13 @@ package firefox
+ 
+ import (
+ 	"fmt"
++	"log"
+ 	"os"
+ 	"os/exec"
+ 	"path/filepath"
+ 	"runtime"
++	"strconv"
++	"strings"
+ 	"sync"
+ 	"time"
+ 
+@@ -35,7 +38,12 @@ type Process struct {
+ 	bidiPort  int
+ 	startedAt time.Time
+ 	waited    bool
+-	mu        sync.Mutex
++	// browserPID is the PID of the process that actually owns the browser
++	// window. On Windows the binary we spawn is a launcher stub that
++	// re-executes the real browser as a child process and then exits, so
++	// cmd.Process.Pid is NOT the browser. browserPID points at the real one.
++	browserPID int
++	mu         sync.Mutex
+ }
+ 
+ // New creates a new Process instance without starting it.
+@@ -135,6 +143,68 @@ func (p *Process) Start(cfg Config) error {
+ 	return nil
+ }
+ 
++// ResolveBrowserPID finds the PID of the process that actually owns the
++// browser and records it, so PID() and Stop() act on the real browser.
++//
++// On Windows the spawned process is a launcher stub that exits as soon as
++// the real browser has re-executed itself, so the spawned PID is useless.
++// The owner of the BiDi listening socket is the real browser.
++//
++// Call this once the BiDi port is up (the port is only bound after the
++// browser has started listening).
++func (p *Process) ResolveBrowserPID() int {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.browserPID > 0 {
++		return p.browserPID
++	}
++	spawned := 0
++	if p.cmd != nil && p.cmd.Process != nil {
++		spawned = p.cmd.Process.Pid
++	}
++	if pid := findBrowserPID(p.bidiPort, spawned); pid > 0 {
++		p.browserPID = pid
++		return pid
++	}
++	return 0
++}
++
++// findBrowserPID returns the PID of the process listening on the BiDi port,
++// which is the real browser process. On Windows the process we spawned is a
++// short-lived launcher stub, so its PID is useless for identification.
++//
++// It returns 0 if the port owner cannot be determined.
++func findBrowserPID(bidiPort int, spawnedPID int) int {
++	port := fmt.Sprintf(":%d", bidiPort)
++
++	// netstat lists the owning PID for every listening socket.
++	if runtime.GOOS == "windows" {
++		out, err := exec.Command("netstat", "-ano").Output()
++		if err == nil {
++			for _, line := range strings.Split(string(out), "\n") {
++				if !strings.Contains(line, "LISTENING") {
++					continue
++				}
++				fields := strings.Fields(line)
++				// Proto  LocalAddress  ForeignAddress  State  PID
++				if len(fields) < 5 {
++					continue
++				}
++				if !strings.HasSuffix(fields[1], port) {
++					continue
++				}
++				if pid, err := strconv.Atoi(fields[len(fields)-1]); err == nil && pid > 0 {
++					return pid
++				}
++			}
++		}
++		return 0
++	}
++
++	// On Unix the spawned process IS the browser.
++	return spawnedPID
++}
++
+ // Client returns the Juggler backend.
+ func (p *Process) Client() backend.Backend {
+ 	p.mu.Lock()
+@@ -146,6 +216,9 @@ func (p *Process) Client() backend.Backend {
+ func (p *Process) PID() int {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
++	if p.browserPID > 0 {
++		return p.browserPID
++	}
+ 	if p.cmd != nil && p.cmd.Process != nil {
+ 		return p.cmd.Process.Pid
+ 	}
+@@ -191,6 +264,16 @@ func (p *Process) Stop() error {
+ 		p.client = nil
+ 	}
+ 
++	// Kill the real browser. On Windows the process we spawned is already
++	// gone (it is a launcher stub), so killing cmd.Process would leave the
++	// actual browser running.
++	if p.browserPID > 0 {
++		if err := killProcessTree(p.browserPID); err != nil {
++			log.Printf("failed to stop browser (pid %d): %v", p.browserPID, err)
++		}
++		p.browserPID = 0
++	}
++
+ 	if p.cmd != nil && p.cmd.Process != nil && !p.waited {
+ 		done := make(chan error, 1)
+ 		go func() { done <- p.cmd.Wait() }()
+@@ -207,6 +290,14 @@ func (p *Process) Stop() error {
+ 	return nil
+ }
+ 
++// killProcessTree terminates a process and all of its children.
++func killProcessTree(pid int) error {
++	if runtime.GOOS == "windows" {
++		return exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
++	}
++	return exec.Command("kill", "-TERM", strconv.Itoa(pid)).Run()
++}
++
+ // Wait blocks until the Firefox process exits.
+ func (p *Process) Wait() error {
+ 	p.mu.Lock()
+-- 
+2.56.1
+

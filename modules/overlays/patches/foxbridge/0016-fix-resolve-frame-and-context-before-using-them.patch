@@ -1,0 +1,320 @@
+From 0e19520afabea04d79460338d374b6aab7d02e4c Mon Sep 17 00:00:00 2001
+From: Shantanu Goel <shantanu.goel@gmail.com>
+Date: Sat, 15 Aug 2026 19:22:32 +0530
+Subject: [PATCH 16/20] fix: resolve frame and context before using them
+
+Juggler resolves Page.navigate as soon as it accepts the navigation, while
+Chrome resolves it on commit. Runtime.evaluate picks its target from
+latestCtx, which still points at the outgoing document until the new
+execution context arrives, so a caller reading the page straight after
+navigate got answers about the previous document -- most often a stale
+"readyState: complete" followed by an empty title, or "Failed to find
+execution context" once the old context was torn down. Wait for the context
+to roll over before returning. Fragment-only navigations keep their context
+and skip the wait; an identical URL is a reload and does not.
+
+Juggler also rejects calls outright when a required parameter is missing:
+
+  Page.navigate     Expected "<root>.frameId" to be |string|
+  Runtime.evaluate  Expected "<root>.executionContextId" to be |string|
+
+Both happen when a freshly attached session is used before its frame and
+context events have landed, which a slow browser makes routine. Wait for
+them at the point of use rather than sending a call Juggler cannot act on.
+Session-less evaluates have nothing to wait for and keep passing through.
+
+A navigation that never commits (DNS failure, download, 204) waits out the
+timeout and returns normally, so the worst case matches the old behaviour
+instead of failing the call.
+---
+ pkg/bridge/page.go      | 130 +++++++++++++++++++++++++++++++++++++++-
+ pkg/bridge/page_test.go |  84 ++++++++++++++++++++++++++
+ pkg/bridge/runtime.go   |  14 +++++
+ 3 files changed, 225 insertions(+), 3 deletions(-)
+
+diff --git a/pkg/bridge/page.go b/pkg/bridge/page.go
+index 297ad39..99c99df 100644
+--- a/pkg/bridge/page.go
++++ b/pkg/bridge/page.go
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"log"
++	"net/url"
+ 	"time"
+ 
+ 	"github.com/VulpineOS/foxbridge/pkg/cdp"
+@@ -36,13 +37,28 @@ func (b *Bridge) handlePage(conn *cdp.Connection, msg *cdp.Message) (json.RawMes
+ 			jugglerParams["frameId"] = b.jugglerFrameIDForSession(msg.SessionID, params.FrameID)
+ 		}
+ 
+-		// Use the stored frameId if available, otherwise try to discover it
++		// Use the stored frameId if available, otherwise try to discover it.
++		// The session's main frame is learned from Page.frameAttached and
++		// Runtime.executionContextCreated, which can still be in flight just after
++		// an attach. Sending the call without one makes Juggler reject it outright
++		// ("Expected <root>.frameId to be |string|"), so wait for it instead —
++		// briefly, and only when we have nothing better to use.
+ 		if _, hasFrame := jugglerParams["frameId"]; !hasFrame || jugglerParams["frameId"] == "main" {
+-			if info, ok := b.sessions.Get(msg.SessionID); ok && info.FrameID != "" {
+-				jugglerParams["frameId"] = info.FrameID
++			frameID, ok := b.waitForMainFrame(msg.SessionID, mainFrameTimeout)
++			if !ok {
++				return nil, &cdp.Error{Code: -32000, Message: "main frame not available for session"}
+ 			}
++			jugglerParams["frameId"] = frameID
+ 		}
+ 
++		// Capture the pre-navigation execution context so the wait below can tell
++		// when the new document has taken over.
++		currentURL := ""
++		if info, ok := b.sessions.Get(msg.SessionID); ok {
++			currentURL = info.URL
++		}
++		priorCtx := b.latestContextForSession(msg.SessionID)
++
+ 		jp, _ := json.Marshal(jugglerParams)
+ 		log.Printf("[page] navigate: params=%s cdpSession=%s", string(jp), msg.SessionID)
+ 		result, err := b.callJuggler(msg.SessionID, "Page.navigate", jugglerParams)
+@@ -50,6 +66,21 @@ func (b *Bridge) handlePage(conn *cdp.Connection, msg *cdp.Message) (json.RawMes
+ 			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
+ 		}
+ 
++		// Juggler resolves Page.navigate as soon as the navigation is accepted,
++		// but Runtime.evaluate targets whatever latestCtx holds — still the
++		// outgoing document until Runtime.executionContextCreated arrives. Chrome
++		// resolves Page.navigate on commit, so callers reasonably read the page
++		// straight afterwards. Returning early lets them evaluate against the old
++		// document (a stale "readyState: complete") or one mid-teardown ("Failed
++		// to find execution context"). Wait for the context to roll over.
++		// Same-document navigations keep their context, so skip the wait there.
++		if !sameDocumentNavigation(currentURL, params.URL) {
++			if _, ok := b.waitForContext(msg.SessionID, priorCtx, navigationCommitTimeout); !ok {
++				log.Printf("[page] navigate: context rollover timed out cdpSession=%s url=%s",
++					msg.SessionID, params.URL)
++			}
++		}
++
+ 		// Juggler returns { navigationId, frameId }. CDP expects { frameId, loaderId }.
+ 		var navResult struct {
+ 			NavigationID string `json:"navigationId"`
+@@ -925,6 +956,99 @@ func (b *Bridge) handlePage(conn *cdp.Connection, msg *cdp.Message) (json.RawMes
+ 	}
+ }
+ 
++// navigationCommitTimeout bounds how long Page.navigate waits for the new
++// document's execution context. A navigation that never commits (DNS failure,
++// download, 204) waits this out and then returns normally, matching the old
++// non-blocking behaviour rather than failing the call.
++const navigationCommitTimeout = 5 * time.Second
++
++// mainFrameTimeout bounds how long a call waits for the session's main frame to
++// be learned. Attach-time frame events normally land in milliseconds; this only
++// has to cover a browser that has become slow enough for them to lag.
++const mainFrameTimeout = 3 * time.Second
++
++// executionContextTimeout bounds how long a call waits for a freshly attached
++// session's first execution context, same reasoning as mainFrameTimeout.
++const executionContextTimeout = 3 * time.Second
++
++// waitForMainFrame returns the session's main frame ID, waiting for it if the
++// attach-time frame events have not landed yet.
++//
++// ponytail: 10ms polling, matching waitForPageSession; the frame arrives on an
++// event, so there is nothing to await on directly without new plumbing.
++func (b *Bridge) waitForMainFrame(cdpSessionID string, timeout time.Duration) (string, bool) {
++	if cdpSessionID == "" {
++		return "", false
++	}
++	deadline := time.Now().Add(timeout)
++	for {
++		if info, ok := b.sessions.Get(cdpSessionID); ok && info.FrameID != "" {
++			return info.FrameID, true
++		}
++		if !time.Now().Before(deadline) {
++			return "", false
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++}
++
++// sameDocumentNavigation reports whether navigating from one URL to the other
++// only changes the fragment. Those keep the existing execution context, so
++// waiting for a rollover that never comes would just stall the call.
++//
++// An identical URL is deliberately not same-document: re-navigating to the page
++// you are already on is a reload, which does build a new document and context.
++func sameDocumentNavigation(currentURL, targetURL string) bool {
++	if currentURL == "" || targetURL == "" {
++		return false
++	}
++	current, err := url.Parse(currentURL)
++	if err != nil {
++		return false
++	}
++	target, err := url.Parse(targetURL)
++	if err != nil {
++		return false
++	}
++	if !target.IsAbs() {
++		target = current.ResolveReference(target)
++	}
++	if current.Fragment == target.Fragment {
++		return false
++	}
++	current.Fragment, target.Fragment = "", ""
++	current.RawFragment, target.RawFragment = "", ""
++	return current.String() == target.String()
++}
++
++// waitForContext blocks until the session has an execution context that differs
++// from priorCtx, and returns it. Pass priorCtx "" to wait for any context at all
++// (a freshly attached session), or the pre-navigation context to wait for the
++// new document to install its own.
++//
++// Juggler requires an executionContextId on evaluate and a frameId on navigate;
++// omitting either makes it reject the call outright, so callers wait here rather
++// than sending something Juggler cannot use.
++//
++// ponytail: 10ms polling, matching waitForPageSession; swap for a
++// navigationCommitted waiter if navigate latency ever shows up in profiles.
++func (b *Bridge) waitForContext(cdpSessionID, priorCtx string, timeout time.Duration) (string, bool) {
++	if cdpSessionID == "" {
++		return "", false
++	}
++	deadline := time.Now().Add(timeout)
++	for {
++		current := b.latestContextForSession(cdpSessionID)
++		if current != "" && current != priorCtx {
++			return current, true
++		}
++		if !time.Now().Before(deadline) {
++			return "", false
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++}
++
+ // toJSString converts a Go string to a JavaScript string literal (JSON-encoded).
+ func toJSString(s string) string {
+ 	data, _ := json.Marshal(s)
+diff --git a/pkg/bridge/page_test.go b/pkg/bridge/page_test.go
+index ccb2938..bfafe8e 100644
+--- a/pkg/bridge/page_test.go
++++ b/pkg/bridge/page_test.go
+@@ -983,3 +983,87 @@ func TestHandlePage_DescribeNode_DelegatesToDOM(t *testing.T) {
+ 		t.Errorf("nodeName = %q, want IFRAME", parsed.Node.NodeName)
+ 	}
+ }
++
++func TestSameDocumentNavigation(t *testing.T) {
++	cases := []struct {
++		name    string
++		current string
++		target  string
++		want    bool
++	}{
++		{"fragment added", "https://example.com/a", "https://example.com/a#top", true},
++		{"fragment changed", "https://example.com/a#one", "https://example.com/a#two", true},
++		{"fragment removed", "https://example.com/a#one", "https://example.com/a", true},
++		{"relative fragment", "https://example.com/a", "#top", true},
++		{"different path", "https://example.com/a", "https://example.com/b", false},
++		{"different query", "https://example.com/a", "https://example.com/a?x=1", false},
++		{"different host", "https://example.com/a", "https://example.org/a", false},
++		{"from about:blank", "about:blank", "https://example.com/", false},
++		{"unknown current", "", "https://example.com/", false},
++		{"reload same url", "https://example.com/a", "https://example.com/a", false},
++		{"reload same url with fragment", "https://example.com/a#top", "https://example.com/a#top", false},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := sameDocumentNavigation(tc.current, tc.target); got != tc.want {
++				t.Errorf("sameDocumentNavigation(%q, %q) = %v, want %v",
++					tc.current, tc.target, got, tc.want)
++			}
++		})
++	}
++}
++
++func TestWaitForContextRolloverDetectsNewContext(t *testing.T) {
++	b, _ := newTestBridge()
++	b.sessions.Add(&cdp.SessionInfo{
++		SessionID:        "page-session-1",
++		JugglerSessionID: "juggler-1",
++		TargetID:         "page-1",
++		Type:             "page",
++	})
++	b.latestCtxMu.Lock()
++	b.latestCtx["juggler-1"] = "id-2"
++	b.latestCtxMu.Unlock()
++
++	if _, ok := b.waitForContext("page-session-1", "id-2", 50*time.Millisecond); ok {
++		t.Fatal("rollover reported while the context was unchanged")
++	}
++	// priorCtx "" is the freshly-attached case: any context will do.
++	if got, ok := b.waitForContext("page-session-1", "", time.Second); !ok || got != "id-2" {
++		t.Fatalf("waitForContext(any) = (%q, %v), want (id-2, true)", got, ok)
++	}
++	go func() {
++		time.Sleep(20 * time.Millisecond)
++		b.latestCtxMu.Lock()
++		b.latestCtx["juggler-1"] = "id-3"
++		b.latestCtxMu.Unlock()
++	}()
++	got, ok := b.waitForContext("page-session-1", "id-2", 2*time.Second)
++	if !ok || got != "id-3" {
++		t.Fatalf("waitForContext = (%q, %v), want (id-3, true)", got, ok)
++	}
++}
++
++func TestWaitForMainFrameArrivesLate(t *testing.T) {
++	b, _ := newTestBridge()
++	b.sessions.Add(&cdp.SessionInfo{
++		SessionID:        "page-session-1",
++		JugglerSessionID: "juggler-1",
++		TargetID:         "page-1",
++		Type:             "page",
++	})
++	if _, ok := b.waitForMainFrame("page-session-1", 50*time.Millisecond); ok {
++		t.Fatal("main frame reported before any frame event arrived")
++	}
++	go func() {
++		time.Sleep(20 * time.Millisecond)
++		b.sessions.SetFrameID("page-session-1", "mainframe-7")
++	}()
++	frameID, ok := b.waitForMainFrame("page-session-1", 2*time.Second)
++	if !ok || frameID != "mainframe-7" {
++		t.Fatalf("waitForMainFrame = (%q, %v), want (mainframe-7, true)", frameID, ok)
++	}
++	if _, ok := b.waitForMainFrame("", time.Second); ok {
++		t.Fatal("empty session reported a main frame")
++	}
++}
+diff --git a/pkg/bridge/runtime.go b/pkg/bridge/runtime.go
+index 007ade6..5b3439d 100644
+--- a/pkg/bridge/runtime.go
++++ b/pkg/bridge/runtime.go
+@@ -102,6 +102,20 @@ func (b *Bridge) handleRuntime(conn *cdp.Connection, msg *cdp.Message) (json.Raw
+ 			b.mainCtxMu.RUnlock()
+ 		}
+ 
++		// A session that has just attached may not have seen its first
++		// Runtime.executionContextCreated yet. Juggler rejects the call outright
++		// when executionContextId is missing ("Expected <root>.executionContextId
++		// to be |string|"), so wait for it rather than sending an unusable call.
++		// Session-less calls have no context to wait on and keep their historical
++		// pass-through behaviour.
++		if execCtxID == "" && msg.SessionID != "" {
++			ctxID, ok := b.waitForContext(msg.SessionID, "", executionContextTimeout)
++			if !ok {
++				return nil, &cdp.Error{Code: -32000, Message: "execution context not available for session"}
++			}
++			execCtxID = ctxID
++		}
++
+ 		// If awaitPromise is requested, wrap the expression so the promise is resolved
+ 		// before returning. Juggler's Runtime.evaluate doesn't support awaitPromise natively.
+ 		expression := params.Expression
+-- 
+2.56.1
+

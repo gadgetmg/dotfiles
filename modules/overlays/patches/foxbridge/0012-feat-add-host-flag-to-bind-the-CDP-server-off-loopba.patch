@@ -1,0 +1,44 @@
+From 9d36fd696234ee63cf94f3b75e46f045c13cae87 Mon Sep 17 00:00:00 2001
+From: Luis Gustavo Wacker <lgcwacker@gmail.com>
+Date: Thu, 13 Aug 2026 15:35:04 -0300
+Subject: [PATCH 12/20] feat: add --host flag to bind the CDP server off
+ loopback
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+foxbridge hardcoded 127.0.0.1 as the CDP bind host (the cdp.Server
+defaults Server.host; cmd/foxbridge never wired SetHost()). Containers
+publishing with -p are unreachable because docker-proxy connects to the
+container's bridge IP, not its loopback — forcing --network host.
+
+Add a --host flag (default 127.0.0.1, preserving upstream behaviour)
+and always call server.SetHost(*host), so bridge-networked sidecars can
+bind 0.0.0.0 inside the container and expose loopback-only -p mappings.
+---
+ cmd/foxbridge/main.go | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/cmd/foxbridge/main.go b/cmd/foxbridge/main.go
+index 4fbe6ae..12006e1 100644
+--- a/cmd/foxbridge/main.go
++++ b/cmd/foxbridge/main.go
+@@ -28,6 +28,7 @@ func main() {
+ 	}
+ 
+ 	port := flag.Int("port", 9222, "CDP WebSocket port")
++	host := flag.String("host", "127.0.0.1", "TCP host to bind the CDP server to (0.0.0.0 to expose)")
+ 	socket := flag.String("socket", "", "Unix-domain socket path for the CDP HTTP/WebSocket server")
+ 	recordPath := flag.String("record", "", "Path to write a CDP wire recording as JSONL")
+ 	binary := flag.String("binary", "", "Firefox/Camoufox binary path")
+@@ -117,6 +118,7 @@ func main() {
+ 	server := cdp.NewServer(*port, func(conn *cdp.Connection, msg *cdp.Message) {
+ 		b.HandleMessage(conn, msg)
+ 	}, sessions)
++	server.SetHost(*host)
+ 	if *socket != "" {
+ 		server.SetUnixSocket(*socket)
+ 	}
+-- 
+2.56.1
+

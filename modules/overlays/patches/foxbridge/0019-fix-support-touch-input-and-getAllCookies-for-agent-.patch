@@ -1,0 +1,94 @@
+From 664ca22f864f1c70a331b0f5e771105c630125cd Mon Sep 17 00:00:00 2001
+From: Abdo <abdoosh100@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 19:28:01 +0200
+Subject: [PATCH 19/20] fix: support touch input and getAllCookies for
+ agent-browser
+
+Adds BiDi touch dispatch (tap/swipe) via pointerType touch, and Network.getAllCookies for agent-browser state save.
+---
+ pkg/backend/bidi/client.go | 41 ++++++++++++++++++++++++++++++++++++++
+ pkg/bridge/network.go      |  9 +++++++++
+ 2 files changed, 50 insertions(+)
+
+diff --git a/pkg/backend/bidi/client.go b/pkg/backend/bidi/client.go
+index 3b92048..e6cd34a 100644
+--- a/pkg/backend/bidi/client.go
++++ b/pkg/backend/bidi/client.go
+@@ -330,6 +330,8 @@ func (c *Client) callWithContext(ctx context.Context, sessionID, method string,
+ 		return c.handlePageBringToFront(ctx, sessionID)
+ 	case "Page.dispatchMouseEvent":
+ 		return c.handleDispatchMouseEvent(ctx, sessionID, params)
++	case "Page.dispatchTouchEvent":
++		return c.handleDispatchTouchEvent(ctx, sessionID, params)
+ 	case "Page.dispatchKeyEvent":
+ 		return c.handleDispatchKeyEvent(ctx, sessionID, params)
+ 	case "Page.insertText":
+@@ -765,6 +767,45 @@ func headerPairsFromRaw(raw json.RawMessage) ([]headerPair, error) {
+ 	return pairs, nil
+ }
+ 
++func (c *Client) handleDispatchTouchEvent(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
++	bidiCtx := c.resolveContext(sessionID)
++	c.ensureContextActive(ctx, bidiCtx)
++	var p struct {
++		Type        string `json:"type"`
++		TouchPoints []struct {
++			X float64 `json:"x"`
++			Y float64 `json:"y"`
++		} `json:"touchPoints"`
++	}
++	if err := json.Unmarshal(params, &p); err != nil {
++		return nil, err
++	}
++	actions := []interface{}{}
++	for _, tp := range p.TouchPoints {
++		switch p.Type {
++		case "touchStart":
++			actions = append(actions,
++				map[string]interface{}{"type": "pointerMove", "x": int(tp.X), "y": int(tp.Y)},
++				map[string]interface{}{"type": "pointerDown", "button": 0},
++			)
++		case "touchMove":
++			actions = append(actions, map[string]interface{}{"type": "pointerMove", "x": int(tp.X), "y": int(tp.Y)})
++		case "touchEnd", "touchCancel":
++			actions = append(actions, map[string]interface{}{"type": "pointerUp", "button": 0})
++		}
++	}
++	bidiParams, _ := json.Marshal(map[string]interface{}{
++		"context": bidiCtx,
++		"actions": []map[string]interface{}{{
++			"type":       "pointer",
++			"id":         "touch",
++			"parameters": map[string]string{"pointerType": "touch"},
++			"actions":    actions,
++		}},
++	})
++	return c.sendBiDi(ctx, "input.performActions", bidiParams)
++}
++
+ func (c *Client) handleSetExtraHTTPHeaders(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
+ 	bidiCtx := c.resolveContext(sessionID)
+ 	var p struct {
+diff --git a/pkg/bridge/network.go b/pkg/bridge/network.go
+index 828ca0e..241e434 100644
+--- a/pkg/bridge/network.go
++++ b/pkg/bridge/network.go
+@@ -43,6 +43,15 @@ func (b *Bridge) handleNetwork(conn *cdp.Connection, msg *cdp.Message) (json.Raw
+ 		}
+ 		return json.RawMessage(`{}`), nil
+ 
++	case "Network.getAllCookies":
++		// agent-browser state save/read uses this to capture every cookie.
++		// BiDi exposes cookies through Browser.getCookies without a URL filter.
++		result, err := b.callJuggler("", "Browser.getCookies", map[string]interface{}{})
++		if err != nil {
++			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
++		}
++		return result, nil
++
+ 	case "Network.getCookies":
+ 		var params struct {
+ 			URLs []string `json:"urls"`
+-- 
+2.56.1
+
