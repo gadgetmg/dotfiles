@@ -142,6 +142,7 @@
                       ngram-placement = "disk";
                       vision-tower-placement = "ram";
                       prefix-cache-mib = "16384";
+                      prefix-cache-ttl = "0";
                       prefix-cache-save = "/var/cache/llama-swap/radiance/${lib.strings.replaceString "/" "_" name}_prefix.cache";
                       expert-stats = "/var/cache/llama-swap/radiance/${lib.strings.replaceString "/" "_" name}_expert.stats";
                     }
