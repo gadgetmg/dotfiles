@@ -21,7 +21,7 @@
         "hermes-agent.env".sopsFile = ./secrets.yaml;
       };
 
-      environment.systemPackages = with pkgs; [llama-cpp hermes-desktop strata radiance];
+      environment.systemPackages = with pkgs; [llama-cpp hermes-desktop strata];
 
       security.pam.loginLimits = [
         {
@@ -129,15 +129,17 @@
             };
             # Helper to launch radiance
             mkRadiance = name: settings: let
-              config = pkgs.writeText "radiance.json" (builtins.toJSON {
+              safeName = lib.strings.replaceString "/" "_" name;
+              radianceConfig = pkgs.writeText "radiance.json" (builtins.toJSON {
                 memory = {
                   host-headroom-mib = 0;
                   queue-reserve = 1;
                 };
                 server = {
                   allow-host = "llama.seigra.net";
-                  host = "127.0.0.1";
-                  capabilities-cache = "/var/cache/llama-swap/radiance/capabilities.cache";
+                  host = "0.0.0.0";
+                  port = "8000";
+                  capabilities-cache = "/cache/capabilities.cache";
                 };
                 models = {
                   "${name}" =
@@ -148,8 +150,8 @@
                       vision-tower-placement = "ram";
                       prefix-cache-mib = "16384";
                       prefix-cache-ttl = "0";
-                      prefix-cache-save = "/var/cache/llama-swap/radiance/${lib.strings.replaceString "/" "_" name}_prefix.cache";
-                      expert-stats = "/var/cache/llama-swap/radiance/${lib.strings.replaceString "/" "_" name}_expert.stats";
+                      prefix-cache-save = "/cache/${safeName}_prefix.cache";
+                      expert-stats = "/cache/${safeName}_expert.stats";
                     }
                     // settings;
                 };
@@ -157,10 +159,40 @@
             in {
               ${name} = {
                 cmd = toString [
-                  (pkgs.writeShellScript "radiance.sh" ''
-                    ${lib.getExe pkgs.radiance} --config <(${lib.getExe pkgs.jq} ".server.port = $1" ${config})
-                  '')
-                  "\${PORT}"
+                  (lib.getExe pkgs.podman)
+                  "run"
+                  "--name"
+                  "radiance-${safeName}"
+                  "--rm"
+                  "--device"
+                  "/dev/kfd"
+                  "--device"
+                  "/dev/dri"
+                  "--group-add"
+                  config.users.groups.render.gid
+                  "--group-add"
+                  config.users.groups.video.gid
+                  "--security-opt"
+                  "seccomp=unconfined"
+                  "--init"
+                  "--ulimit"
+                  "memlock=-1"
+                  "-v"
+                  "/opt/models:/opt/models:ro"
+                  "-v"
+                  "/var/cache/llama-swap/radiance:/cache"
+                  "-v"
+                  "${radianceConfig}:/etc/radiance/radiance.yaml:ro"
+                  "-p"
+                  "127.0.0.1:\${PORT}:8000"
+                  "docker.io/stilldeadcode/radiance:2.10.0"
+                  "--config"
+                  "/etc/radiance/radiance.yaml"
+                ];
+                cmdStop = toString [
+                  (lib.getExe pkgs.podman)
+                  "stop"
+                  "radiance-${name}"
                 ];
                 capabilities.context = settings.max-model-len;
               };
@@ -263,6 +295,7 @@
         isSystemUser = true;
       };
       users.groups.llama-swap = {};
+      users.groups.podman.members = ["llama-swap"];
 
       systemd.services = {
         llama-swap = {
@@ -272,6 +305,8 @@
               rocmPackages.rocm-smi
               libdrm
             ]);
+            HOME = "/var/cache/llama-swap";
+            CONTAINER_HOST = "unix:///run/podman/podman.sock";
           };
           serviceConfig = {
             User = "llama-swap";

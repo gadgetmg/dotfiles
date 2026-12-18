@@ -992,46 +992,6 @@
         "type": "github"
       }
     },
-    "radiance-nix": {
-      "inputs": {
-        "nixpkgs": [
-          "unstable"
-        ],
-        "radiance-src": "radiance-src",
-        "therock-sdk": "therock-sdk"
-      },
-      "locked": {
-        "lastModified": 1797018874,
-        "narHash": "sha256-cjnVB92nOzmlZd30lHgsMz1j1r1VqAQlD5SIyMvezAQ=",
-        "owner": "ewtodd",
-        "repo": "radiance-nix",
-        "rev": "c53ed8c806ed5dd47bd534d0f3e8f0ff0585e611",
-        "type": "github"
-      },
-      "original": {
-        "owner": "ewtodd",
-        "repo": "radiance-nix",
-        "type": "github"
-      }
-    },
-    "radiance-src": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1796917847,
-        "narHash": "sha256-ge7jGaQQzvPjjx0MDFJ3UtxA0JXbi4Qh1Rue15sy5iU=",
-        "ref": "HEAD",
-        "rev": "acd90986892f8c6da16342989a24fc4850191d2a",
-        "shallow": true,
-        "type": "git",
-        "url": "https://codeberg.org/StillDeadcode/radiance"
-      },
-      "original": {
-        "rev": "acd90986892f8c6da16342989a24fc4850191d2a",
-        "shallow": true,
-        "type": "git",
-        "url": "https://codeberg.org/StillDeadcode/radiance"
-      }
-    },
     "root": {
       "inputs": {
         "ala-lape": "ala-lape",
@@ -1053,7 +1013,6 @@
         "nixpkgs": "nixpkgs_5",
         "nixvirt": "nixvirt",
         "nur": "nur",
-        "radiance-nix": "radiance-nix",
         "sops-nix": "sops-nix",
         "trunk": "trunk",
         "unstable": "unstable",
@@ -1158,27 +1117,6 @@
       "original": {
         "owner": "nix-systems",
         "repo": "default-linux",
-        "type": "github"
-      }
-    },
-    "therock-sdk": {
-      "inputs": {
-        "nixpkgs": [
-          "radiance-nix",
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1793405088,
-        "narHash": "sha256-hhPKa3//aLFmdHoAN0wVRkq867sQh9C2BkNHJ0D09f0=",
-        "owner": "ewtodd",
-        "repo": "therock-sdk-nix",
-        "rev": "92e7f7b0929a0aeb3e32bd0ff8495a8b04f12119",
-        "type": "github"
-      },
-      "original": {
-        "owner": "ewtodd",
-        "repo": "therock-sdk-nix",
         "type": "github"
       }
     },

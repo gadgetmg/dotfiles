@@ -23,7 +23,6 @@
       inherit (unstable) opencode onedrive caido llama-cpp;
       inherit (trunk) llama-swap;
       zen = inputs'.zen-browser.packages.default;
-      radiance = inputs'.radiance-nix.packages.default;
       foxbridge = prev.foxbridge.overrideAttrs (previousAttrs: rec {
         version = "7dee166";
 

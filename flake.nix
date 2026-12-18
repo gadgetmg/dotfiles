@@ -73,11 +73,6 @@
       inputs.nixpkgs.follows = "unstable";
     };
 
-    radiance-nix = {
-      url = "github:ewtodd/radiance-nix";
-      inputs.nixpkgs.follows = "unstable";
-    };
-
     firecrawl-nix = {
       url = "github:stefanboca/firecrawl-nix";
       inputs.nixpkgs.follows = "unstable";
