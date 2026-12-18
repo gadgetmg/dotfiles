@@ -73,29 +73,32 @@
           validateConfigFile = false;
           settings = let
             # Helper to launch llama-server in llama-swap with specified settings + opinionated defaults
-            llama-server = hf-repo: settings:
-              toString [
-                (lib.getExe' pkgs.llama-cpp "llama-server")
-                (lib.cli.toCommandLine (optionName: {
-                    option = "--${optionName}";
-                    sep = " ";
-                    explicitBool = false;
-                  }) ({
-                      inherit hf-repo;
-                      port = "\${PORT}";
-                      no-ui = true;
-                      n-gpu-layers = "all";
-                      no-mmproj-offload = true;
-                      override-tensor = "per_layer_token_embd=CPU,token_embd.weight=CPU";
-                      fit-target = "512";
-                      cache-type-k = "q8_0";
-                      cache-type-v = "q8_0";
-                      spec-type = "ngram-mod";
-                    }
-                    // settings))
-              ];
+            mkLlama = name: hf-repo: settings: {
+              ${name} = {
+                cmd = toString [
+                  (lib.getExe' pkgs.llama-cpp "llama-server")
+                  (lib.cli.toCommandLine (optionName: {
+                      option = "--${optionName}";
+                      sep = " ";
+                      explicitBool = false;
+                    }) ({
+                        inherit hf-repo;
+                        port = "\${PORT}";
+                        no-ui = true;
+                        n-gpu-layers = "all";
+                        no-mmproj-offload = true;
+                        override-tensor = "per_layer_token_embd=CPU,token_embd.weight=CPU";
+                        fit-target = "512";
+                        cache-type-k = "q8_0";
+                        cache-type-v = "q8_0";
+                        spec-type = "ngram-mod";
+                      }
+                      // settings))
+                ];
+              };
+            };
             # Helper to launch strata
-            strata = family: model: settings: let
+            mkStrata = name: family: model: settings: let
               installArgs = toString [
                 (lib.cli.toCommandLine
                   (optionName: {
@@ -111,18 +114,21 @@
                   explicitBool = false;
                 })
                 settings)));
-            in
-              toString [
-                (pkgs.writeShellScript "strata.sh" ''
-                  configFile=/var/cache/llama-swap/.local/share/strata/install/${lib.toLower "strata-${family}-${model}.json"}
-                  ${lib.getExe pkgs.strata} install ${installArgs} --port $1 --no-start --yes
-                  ${lib.getExe pkgs.jq} '.user_args = ${userArgs}' $configFile | ${lib.getExe' pkgs.moreutils "sponge"} $configFile
-                  ${lib.getExe pkgs.strata} serve --config $configFile
-                '')
-                "\${PORT}"
-              ];
+            in {
+              ${name} = {
+                cmd = toString [
+                  (pkgs.writeShellScript "strata.sh" ''
+                    configFile=/var/cache/llama-swap/.local/share/strata/install/${lib.toLower "strata-${family}-${model}.json"}
+                    ${lib.getExe pkgs.strata} install ${installArgs} --port $1 --no-start --yes
+                    ${lib.getExe pkgs.jq} '.user_args = ${userArgs}' $configFile | ${lib.getExe' pkgs.moreutils "sponge"} $configFile
+                    ${lib.getExe pkgs.strata} serve --config $configFile
+                  '')
+                  "\${PORT}"
+                ];
+              };
+            };
             # Helper to launch radiance
-            radiance = name: model: settings: let
+            mkRadiance = name: settings: let
               config = pkgs.writeText "radiance.json" (builtins.toJSON {
                 memory = {
                   host-headroom-mib = 0;
@@ -136,7 +142,6 @@
                 models = {
                   "${name}" =
                     {
-                      inherit model;
                       max-num-seqs = 1;
                       kv-cache-dtype = "i8";
                       ngram-placement = "disk";
@@ -149,13 +154,17 @@
                     // settings;
                 };
               });
-            in
-              toString [
-                (pkgs.writeShellScript "radiance.sh" ''
-                  ${lib.getExe pkgs.radiance} --config <(${lib.getExe pkgs.jq} ".server.port = $1" ${config})
-                '')
-                "\${PORT}"
-              ];
+            in {
+              ${name} = {
+                cmd = toString [
+                  (pkgs.writeShellScript "radiance.sh" ''
+                    ${lib.getExe pkgs.radiance} --config <(${lib.getExe pkgs.jq} ".server.port = $1" ${config})
+                  '')
+                  "\${PORT}"
+                ];
+                capabilities.context = settings.max-model-len;
+              };
+            };
           in {
             store.path = "/var/cache/llama-swap/metrics.db";
             healthCheckTimeout = 900;
@@ -164,49 +173,43 @@
                 "^\\/history"
               ];
             };
-            models = {
-              "qwen/qwen4-35b-a3b" = {
-                cmd = radiance "qwen/qwen4-35b-a3b" "/opt/models/qwen4-35b-a3b-iq4r-v4-df2.rad" {
-                  placement = "expert_tiered";
-                  max-model-len = 1048576; # 1M
-                  host-pool-mib = 16384;
-                  max-num-seqs = 8;
-                  kv-cache-dtype = "i6r";
-                };
+            models =
+              mkRadiance "qwen/qwen4-35b-a3b" {
+                model = "/opt/models/qwen4-35b-a3b-iq4r-v4-df2.rad";
+                placement = "expert_tiered";
+                max-model-len = 1048576; # 1M
+                host-pool-mib = 16384;
+                max-num-seqs = 8;
+                kv-cache-dtype = "i6r";
+              }
+              // mkRadiance "qwen/qwen4-35b-a3b:uncensored" {
+                model = "/opt/models/qwen4-35b-a3b-uncensored-iq4r-v4-df2.rad";
+                placement = "expert_tiered";
+                max-model-len = 1048576; # 1M
+                host-pool-mib = 16384;
+                max-num-seqs = 8;
+                kv-cache-dtype = "i6r";
+              }
+              // mkRadiance "thinkingmachines/inkling-2-mini" {
+                model = "/opt/models/inkling-2-mini-iq4r-v4.rad";
+                placement = "expert_tiered";
+                max-model-len = 1048576; # 1M
+                host-pool-mib = 16384;
+                max-num-seqs = 8;
+              }
+              // mkRadiance "qwen/qwen3.8-27b" {
+                model = "/opt/models/qwen3.8-27b-iq3r-s-v4.rad";
+                max-model-len = 131072; # 128k
+                max-num-seqs = 2;
+                kv-cache-dtype = "i4r";
+              }
+              // mkRadiance "liquid/lfm-3-1.7b" {
+                model = "/opt/models/lfm3-1.7b-iq8r.rad";
+                vision-tower-placement = "vram";
+                max-model-len = 262144; # 256k
+                default-max-tokens = 2097152;
+                max-num-seqs = 16;
               };
-              "qwen/qwen4-35b-a3b:uncensored" = {
-                cmd = radiance "qwen/qwen4-35b-a3b" "/opt/models/qwen4-35b-a3b-uncensored-iq4r-v4-df2.rad" {
-                  placement = "expert_tiered";
-                  max-model-len = 1048576; # 1M
-                  host-pool-mib = 16384;
-                  max-num-seqs = 8;
-                  kv-cache-dtype = "i6r";
-                };
-              };
-              "thinkingmachines/inkling-2-mini" = {
-                cmd = radiance "thinkingmachines/inkling-2-mini" "/opt/models/inkling-2-mini-iq4r-v4.rad" {
-                  placement = "expert_tiered";
-                  max-model-len = 1048576; # 1M
-                  host-pool-mib = 16384;
-                  max-num-seqs = 8;
-                };
-              };
-              "qwen/qwen3.8-27b" = {
-                cmd = radiance "qwen/qwen3.8-27b" "/opt/models/qwen3.8-27b-iq3r-s-v4.rad" {
-                  max-model-len = 131072; # 128k
-                  max-num-seqs = 2;
-                  kv-cache-dtype = "i4r";
-                };
-              };
-              "liquid/lfm-3-1.7b" = {
-                cmd = radiance "liquid/lfm-3-1.7b" "/opt/models/lfm3-1.7b-iq8r.rad" {
-                  vision-tower-placement = "vram";
-                  default-max-tokens = 2097152;
-                  max-model-len = 262144;
-                  max-num-seqs = 16;
-                };
-              };
-            };
           };
         };
 
