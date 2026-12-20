@@ -270,7 +270,17 @@
                 out = ["text"];
                 tools = true;
                 reasoning = true;
-              };
+              }
+              // mkLlama "meta/muse-glimmer-1.5" {
+                model = "/opt/models/Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf";
+                model-draft = "/opt/models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf";
+                spec-type = "draft-dflash2,ngram-mod";
+                fit-target = 3072;
+              } {}
+              // mkLlama "mistralai/mistral-5-flash" {
+                model = "/opt/models/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf";
+                cpu-moe = true;
+              } {};
           };
         };
 
