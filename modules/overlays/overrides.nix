@@ -1,6 +1,6 @@
 {withSystem, ...}: {
   flake.overlays.overrides = final: prev:
-    withSystem prev.stdenv.hostPlatform.system ({inputs', ...}: let
+    withSystem prev.stdenv.hostPlatform.system (_: let
       mkWrappedAppWithFlags = name: pkg: flags: (
         final.symlinkJoin {
           inherit name;
@@ -22,8 +22,5 @@
       };
       heroic = mkWrappedAppWithFlags "heroic" prev.heroic "--disable-gpu";
       signal-desktop = mkWrappedAppWithFlags "signal-desktop" prev.signal-desktop "--disable-gpu";
-      hermes-desktop = inputs'.hermes-agent.packages.desktop.override {
-        extraEnv.HERMES_DESKTOP_DISABLE_GPU = "1";
-      };
     });
 }

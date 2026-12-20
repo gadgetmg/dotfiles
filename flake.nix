@@ -10,7 +10,6 @@
 
     nixos-hardware.url = "github:NixOS/nixos-hardware";
     nix-cachyos-kernel.url = "github:xddxdd/nix-cachyos-kernel/release";
-    hermes-agent.url = "github:NousResearch/hermes-agent/v1.0.0";
     zen-browser.url = "github:0xc000022070/zen-browser-flake";
 
     nur = {

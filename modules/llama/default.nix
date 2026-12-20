@@ -21,8 +21,6 @@
         "hermes-agent.env".sopsFile = ./secrets.yaml;
       };
 
-      environment.systemPackages = with pkgs; [llama-cpp hermes-desktop strata];
-
       security.pam.loginLimits = [
         {
           domain = "*";
@@ -39,7 +37,7 @@
 
       virtualisation.oci-containers.containers = {
         hermes-agent = {
-          image = "docker.io/nousresearch/hermes-agent:v1.0.4";
+          image = "docker.io/nousresearch/hermes-agent:v1.0.6";
           autoStart = true;
           extraOptions = ["--network=host"];
           volumes = [
@@ -63,7 +61,6 @@
       services = {
         foxbridge = {
           enable = true;
-          backend = "bidi";
           camoufox.package = pkgs.camoufox-bin;
         };
 
@@ -73,17 +70,39 @@
           validateConfigFile = false;
           settings = let
             # Helper to launch llama-server in llama-swap with specified settings + opinionated defaults
-            mkLlama = name: hf-repo: settings: {
+            mkLlama = name: settings: capabilities: let
+              safeName = lib.strings.replaceStrings ["/" ":"] ["_" "_"] name;
+            in {
               ${name} = {
                 cmd = toString [
-                  (lib.getExe' pkgs.llama-cpp "llama-server")
+                  (lib.getExe pkgs.podman)
+                  "run"
+                  "--name"
+                  "llama-${safeName}"
+                  "--rm"
+                  "--device"
+                  "/dev/kfd"
+                  "--device"
+                  "/dev/dri"
+                  "--group-add"
+                  config.users.groups.render.gid
+                  "--group-add"
+                  config.users.groups.video.gid
+                  "--security-opt"
+                  "seccomp=unconfined"
+                  "--init"
+                  "--ulimit"
+                  "memlock=-1"
+                  "-v"
+                  "/opt/models:/opt/models:ro"
+                  "-p"
+                  "127.0.0.1:\${PORT}:8080"
+                  "ghcr.io/ggml-org/llama.cpp:server-rocm-b13499"
                   (lib.cli.toCommandLine (optionName: {
                       option = "--${optionName}";
                       sep = " ";
                       explicitBool = false;
                     }) ({
-                        inherit hf-repo;
-                        port = "\${PORT}";
                         no-ui = true;
                         n-gpu-layers = "all";
                         no-mmproj-offload = true;
@@ -92,44 +111,22 @@
                         cache-type-k = "q8_0";
                         cache-type-v = "q8_0";
                         spec-type = "ngram-mod";
+                        load-mode = "none";
                       }
                       // settings))
                 ];
-              };
-            };
-            # Helper to launch strata
-            mkStrata = name: family: model: settings: let
-              installArgs = toString [
-                (lib.cli.toCommandLine
-                  (optionName: {
-                    option = "--${optionName}";
-                    sep = " ";
-                    explicitBool = false;
-                  }) {inherit family model;})
-              ];
-              userArgs = builtins.toJSON (lib.strings.splitString " " (toString (lib.cli.toCommandLine
-                (optionName: {
-                  option = "--${optionName}";
-                  sep = " ";
-                  explicitBool = false;
-                })
-                settings)));
-            in {
-              ${name} = {
-                cmd = toString [
-                  (pkgs.writeShellScript "strata.sh" ''
-                    configFile=/var/cache/llama-swap/.local/share/strata/install/${lib.toLower "strata-${family}-${model}.json"}
-                    ${lib.getExe pkgs.strata} install ${installArgs} --port $1 --no-start --yes
-                    ${lib.getExe pkgs.jq} '.user_args = ${userArgs}' $configFile | ${lib.getExe' pkgs.moreutils "sponge"} $configFile
-                    ${lib.getExe pkgs.strata} serve --config $configFile
-                  '')
-                  "\${PORT}"
+                cmdStop = toString [
+                  (lib.getExe pkgs.podman)
+                  "stop"
+                  "llama-${safeName}"
                 ];
+                inherit capabilities;
               };
             };
             # Helper to launch radiance
-            mkRadiance = name: settings: let
-              safeName = lib.strings.replaceString "/" "_" name;
+            mkRadiance = name: settings: capabilities: let
+              radianceName = lib.strings.replaceString ":" "_" name;
+              safeName = lib.strings.replaceString "/" "_" radianceName;
               radianceConfig = pkgs.writeText "radiance.json" (builtins.toJSON {
                 memory = {
                   host-headroom-mib = 0;
@@ -142,7 +139,7 @@
                   capabilities-cache = "/cache/capabilities.cache";
                 };
                 models = {
-                  "${name}" =
+                  "${radianceName}" =
                     {
                       max-num-seqs = 1;
                       kv-cache-dtype = "i8";
@@ -185,16 +182,17 @@
                   "${radianceConfig}:/etc/radiance/radiance.yaml:ro"
                   "-p"
                   "127.0.0.1:\${PORT}:8000"
-                  "docker.io/stilldeadcode/radiance:2.10.0"
+                  "docker.io/stilldeadcode/radiance:2.11.0"
                   "--config"
                   "/etc/radiance/radiance.yaml"
                 ];
                 cmdStop = toString [
                   (lib.getExe pkgs.podman)
                   "stop"
-                  "radiance-${name}"
+                  "radiance-${safeName}"
                 ];
-                capabilities.context = settings.max-model-len;
+                useModelName = radianceName;
+                capabilities = {context = settings.max-model-len;} // capabilities;
               };
             };
           in {
@@ -213,6 +211,12 @@
                 host-pool-mib = 16384;
                 max-num-seqs = 8;
                 kv-cache-dtype = "i6r";
+              } {
+                "in" = ["text" "image"];
+                out = ["text"];
+                tools = true;
+                reasoning = true;
+                reasoning_efforts = ["low" "high" "xhigh"];
               }
               // mkRadiance "qwen/qwen4-35b-a3b:uncensored" {
                 model = "/opt/models/qwen4-35b-a3b-uncensored-iq4r-v4-df2.rad";
@@ -221,6 +225,14 @@
                 host-pool-mib = 16384;
                 max-num-seqs = 8;
                 kv-cache-dtype = "i6r";
+                prefix-cache-save = "/cache/qwen_qwen4-35b-a3b_prefix.cache";
+                expert-stats = "/cache/qwen_qwen4-35b-a3b_expert.stats";
+              } {
+                "in" = ["text" "image"];
+                out = ["text"];
+                tools = true;
+                reasoning = true;
+                reasoning_efforts = ["low" "high" "xhigh"];
               }
               // mkRadiance "thinkingmachines/inkling-2-mini" {
                 model = "/opt/models/inkling-2-mini-iq4r-v4.rad";
@@ -228,12 +240,24 @@
                 max-model-len = 1048576; # 1M
                 host-pool-mib = 16384;
                 max-num-seqs = 8;
+              } {
+                "in" = ["text" "image"];
+                out = ["text"];
+                tools = true;
+                reasoning = true;
+                reasoning_efforts = ["minimal" "low" "medium" "high" "xhigh"];
               }
               // mkRadiance "qwen/qwen3.8-27b" {
                 model = "/opt/models/qwen3.8-27b-iq3r-s-v4.rad";
                 max-model-len = 131072; # 128k
                 max-num-seqs = 2;
                 kv-cache-dtype = "i4r";
+              } {
+                "in" = ["text" "image"];
+                out = ["text"];
+                tools = true;
+                reasoning = true;
+                reasoning_efforts = ["low" "medium" "xhigh"];
               }
               // mkRadiance "liquid/lfm-3-1.7b" {
                 model = "/opt/models/lfm3-1.7b-iq8r.rad";
@@ -241,6 +265,11 @@
                 max-model-len = 262144; # 256k
                 default-max-tokens = 2097152;
                 max-num-seqs = 16;
+              } {
+                "in" = ["text"];
+                out = ["text"];
+                tools = true;
+                reasoning = true;
               };
           };
         };
@@ -290,12 +319,16 @@
         };
       };
 
-      users.users.llama-swap = {
-        group = "llama-swap";
-        isSystemUser = true;
+      users = {
+        users.llama-swap = {
+          group = "llama-swap";
+          isSystemUser = true;
+        };
+        groups = {
+          llama-swap = {};
+          podman.members = ["llama-swap"];
+        };
       };
-      users.groups.llama-swap = {};
-      users.groups.podman.members = ["llama-swap"];
 
       systemd.services = {
         llama-swap = {
