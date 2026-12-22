@@ -344,11 +344,11 @@
         "pkgs-by-name-for-flake-parts": "pkgs-by-name-for-flake-parts"
       },
       "locked": {
-        "lastModified": 1796853364,
-        "narHash": "sha256-vTvXPr39UBvO4jN8fuaKdB3hhHYcOD6ul0ZtiPDC+4U=",
+        "lastModified": 1797880525,
+        "narHash": "sha256-lv6hT8HwbiTzxl9pBAMvpP9UlXmpJaXWDK7ZhhiZU90=",
         "owner": "gadgetmg",
         "repo": "nix-packages",
-        "rev": "d80374ee9256c64aa27bd63e269139f66dd722d4",
+        "rev": "26082d78f9423c0ff046093189d9877ecd129fd7",
         "type": "github"
       },
       "original": {
