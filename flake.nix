@@ -67,11 +67,6 @@
       inputs.nixpkgs.follows = "unstable";
     };
 
-    wayland-pipewire-idle-inhibit = {
-      url = "github:rafaelrc7/wayland-pipewire-idle-inhibit";
-      inputs.nixpkgs.follows = "unstable";
-    };
-
     firecrawl-nix = {
       url = "github:stefanboca/firecrawl-nix";
       inputs.nixpkgs.follows = "unstable";

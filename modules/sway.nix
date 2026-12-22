@@ -1,13 +1,9 @@
-{inputs, ...}: {
+_: {
   flake.modules.nixos.sway = {
     pkgs,
     lib,
     ...
   }: {
-    imports = [
-      inputs.wayland-pipewire-idle-inhibit.nixosModules.default
-    ];
-
     programs = {
       sway.enable = true;
       sway.extraSessionCommands = ''
@@ -57,7 +53,6 @@
         openFirewall = true;
       };
       passSecretService.enable = true;
-      wayland-pipewire-idle-inhibit.enable = true;
     };
 
     systemd.user = {
