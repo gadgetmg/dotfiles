@@ -33,16 +33,19 @@
       systemd.tmpfiles.rules = [
         "d /var/lib/hermes/.hermes 0750 10000 10000 -"
         "d /var/cache/llama-swap/radiance 0750 llama-swap llama-swap -"
+        "d /var/cache/llama-swap/strata/qwen_qwen3.8-flash 0750 llama-swap llama-swap -"
+        "d /var/cache/llama-swap/strata/mistralai_mistral-5-nano 0750 llama-swap llama-swap -"
       ];
 
       virtualisation.oci-containers.containers = {
         hermes-agent = {
-          image = "docker.io/nousresearch/hermes-agent:v1.0.6";
+          image = "docker.io/nousresearch/hermes-agent:v1.0.8";
           autoStart = true;
           extraOptions = ["--network=host"];
           volumes = [
             "/var/lib/hermes/.hermes:/var/lib/hermes/.hermes"
             "/var/run/docker.sock:/var/run/docker.sock"
+            "/var/lib/hermes/actual-data:/opt/data/actual-data"
           ];
           environment = {
             HERMES_HOME = "/var/lib/hermes/.hermes";
@@ -61,6 +64,7 @@
       services = {
         foxbridge = {
           enable = true;
+          backend = "bidi";
           camoufox.package = pkgs.camoufox-bin;
         };
 
@@ -96,13 +100,14 @@
                   "-v"
                   "/opt/models:/opt/models:ro"
                   "-p"
-                  "127.0.0.1:\${PORT}:8080"
-                  "ghcr.io/ggml-org/llama.cpp:server-rocm-b13499"
+                  "127.0.0.1:\${PORT}:9931"
+                  "ghcr.io/stew675/llama-cpp-rdna-boosts:rocm-10.2-v20-6a72ead81-r587"
                   (lib.cli.toCommandLine (optionName: {
                       option = "--${optionName}";
                       sep = " ";
                       explicitBool = false;
                     }) ({
+                        port = 9931;
                         no-ui = true;
                         n-gpu-layers = "all";
                         no-mmproj-offload = true;
@@ -120,13 +125,80 @@
                   "stop"
                   "llama-${safeName}"
                 ];
-                inherit capabilities;
+                capabilities = {context = settings.ctx-size;} // capabilities;
+              };
+            };
+            # Helper to launch Strata
+            mkStrata = name: settings: capabilities: let
+              safeName = lib.strings.replaceStrings ["/" ":"] ["_" "_"] name;
+              envArgs = set:
+                builtins.concatLists (
+                  lib.mapAttrsToList (
+                    name: value: let
+                      key = lib.replaceStrings ["-" "."] ["_" "_"] (lib.toUpper name);
+                    in ["-e" "${key}=${toString value}"]
+                  )
+                  set
+                );
+            in {
+              ${name} = {
+                cmd = toString [
+                  (lib.getExe pkgs.podman)
+                  "run"
+                  "--name"
+                  "strata-${safeName}"
+                  "--rm"
+                  "--device"
+                  "/dev/kfd"
+                  "--device"
+                  "/dev/dri"
+                  "--group-add"
+                  config.users.groups.render.gid
+                  "--group-add"
+                  config.users.groups.video.gid
+                  "--security-opt"
+                  "seccomp=unconfined"
+                  "--ulimit"
+                  "memlock=-1"
+                  "--shm-size"
+                  "2g"
+                  "--stop-timeout"
+                  "120"
+                  "-v"
+                  "/opt/models:/opt/models:ro"
+                  "-v"
+                  "/var/cache/llama-swap/strata/${safeName}:/data"
+                  (envArgs (
+                    {
+                      model-path = "/opt/models";
+                      api-key = "insecure";
+                      vision = "cpu";
+                    }
+                    // settings
+                  ))
+                  "-p"
+                  "127.0.0.1:\${PORT}:8080"
+                  "ghcr.io/niko1221/strata:0.2.37-rocm-gfx120x"
+                ];
+                cmdStop = toString [
+                  (lib.getExe pkgs.podman)
+                  "stop"
+                  "strata-${safeName}"
+                ];
+                disablePassthroughAuth = true;
+                capabilities = {inherit (settings) context;} // capabilities;
               };
             };
             # Helper to launch radiance
             mkRadiance = name: settings: capabilities: let
               radianceName = lib.strings.replaceString ":" "_" name;
               safeName = lib.strings.replaceString "/" "_" radianceName;
+              version = "2.12.0";
+              ktqVersion = "0.7.4";
+              ktqPlugin = pkgs.fetchzip {
+                url = "https://codeberg.org/keptn42/radiance-ktq/releases/download/ktq-${version}-r${ktqVersion}/radiance-ktq-ktq-${version}-r${ktqVersion}-linux-x86_64-gfx1201.tar.gz";
+                hash = "sha256-NFWtaMyNpD1lenEL4dmN4snRyNutaN75yrB+rKFNFrY=";
+              };
               radianceConfig = pkgs.writeText "radiance.json" (builtins.toJSON {
                 memory = {
                   host-headroom-mib = 0;
@@ -174,6 +246,10 @@
                   "--init"
                   "--ulimit"
                   "memlock=-1"
+                  "-e"
+                  "RADIANCE_HOME=/plugins/ktq:/opt/radiance/share/radiance"
+                  "-v"
+                  "${ktqPlugin}:/plugins/ktq:ro"
                   "-v"
                   "/opt/models:/opt/models:ro"
                   "-v"
@@ -182,7 +258,7 @@
                   "${radianceConfig}:/etc/radiance/radiance.yaml:ro"
                   "-p"
                   "127.0.0.1:\${PORT}:8000"
-                  "docker.io/stilldeadcode/radiance:2.11.0"
+                  "docker.io/stilldeadcode/radiance:${version}"
                   "--config"
                   "/etc/radiance/radiance.yaml"
                 ];
@@ -203,14 +279,15 @@
                 "^\\/history"
               ];
             };
+            apiKeys = ["insecure"];
             models =
               mkRadiance "qwen/qwen4-35b-a3b" {
-                model = "/opt/models/qwen4-35b-a3b-iq4r-v4-df2.rad";
+                model = "/opt/models/qwen4-35b-a3b-iq4r-v4-df2-1215.rad";
                 placement = "expert_tiered";
                 max-model-len = 1048576; # 1M
-                host-pool-mib = 16384;
-                max-num-seqs = 8;
-                kv-cache-dtype = "i6r";
+                host-pool-mib = 8448;
+                max-num-seqs = 1;
+                kv-resident = 1;
               } {
                 "in" = ["text" "image"];
                 out = ["text"];
@@ -218,28 +295,25 @@
                 reasoning = true;
                 reasoning_efforts = ["low" "high" "xhigh"];
               }
-              // mkRadiance "qwen/qwen4-35b-a3b:uncensored" {
-                model = "/opt/models/qwen4-35b-a3b-uncensored-iq4r-v4-df2.rad";
-                placement = "expert_tiered";
-                max-model-len = 1048576; # 1M
-                host-pool-mib = 16384;
-                max-num-seqs = 8;
-                kv-cache-dtype = "i6r";
-                prefix-cache-save = "/cache/qwen_qwen4-35b-a3b_prefix.cache";
-                expert-stats = "/cache/qwen_qwen4-35b-a3b_expert.stats";
+              // mkStrata "qwen/qwen3.8-flash" {
+                family = "unsloth";
+                model = "UD-Q2_K_XL";
+                context = 1048576; # 1M
+                drafting = "dflash2";
+                parallel = 1;
               } {
                 "in" = ["text" "image"];
                 out = ["text"];
                 tools = true;
                 reasoning = true;
-                reasoning_efforts = ["low" "high" "xhigh"];
+                reasoning_efforts = ["medium" "xhigh"];
               }
               // mkRadiance "thinkingmachines/inkling-2-mini" {
                 model = "/opt/models/inkling-2-mini-iq4r-v4.rad";
                 placement = "expert_tiered";
-                max-model-len = 1048576; # 1M
+                max-model-len = 327680; # 320k
                 host-pool-mib = 16384;
-                max-num-seqs = 8;
+                max-num-seqs = 1;
               } {
                 "in" = ["text" "image"];
                 out = ["text"];
@@ -248,8 +322,8 @@
                 reasoning_efforts = ["minimal" "low" "medium" "high" "xhigh"];
               }
               // mkRadiance "qwen/qwen3.8-27b" {
-                model = "/opt/models/qwen3.8-27b-iq3r-s-v4.rad";
-                max-model-len = 131072; # 128k
+                model = "/opt/models/qwen3.8-27b-exl3-v3.1-2.50bpw.rad";
+                max-model-len = 262144; # 256k
                 max-num-seqs = 2;
                 kv-cache-dtype = "i4r";
               } {
@@ -257,7 +331,7 @@
                 out = ["text"];
                 tools = true;
                 reasoning = true;
-                reasoning_efforts = ["low" "medium" "xhigh"];
+                reasoning_efforts = ["medium" "xhigh"];
               }
               // mkRadiance "liquid/lfm-3-1.7b" {
                 model = "/opt/models/lfm3-1.7b-iq8r.rad";
@@ -272,15 +346,36 @@
                 reasoning = true;
               }
               // mkLlama "meta/muse-glimmer-1.5" {
-                model = "/opt/models/Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf";
+                model = "/opt/models/Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf";
                 model-draft = "/opt/models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf";
+                mmproj = "/opt/models/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf";
                 spec-type = "draft-dflash2,ngram-mod";
-                fit-target = 3072;
-              } {}
-              // mkLlama "mistralai/mistral-5-flash" {
-                model = "/opt/models/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf";
-                cpu-moe = true;
-              } {};
+                ctx-size = 327680; # 320k
+                cache-type-k = "q5_1";
+                cache-type-v = "q5_1";
+                cache-type-k-draft = "q5_1";
+                cache-type-v-draft = "q5_1";
+              } {
+                "in" = ["text" "image"];
+                out = ["text"];
+                tools = true;
+                reasoning = true;
+                reasoning_efforts = ["low" "medium" "high" "xhigh"];
+              }
+              // mkStrata "mistralai/mistral-5-nano" {
+                family = "nemochonk";
+                model = "Ultra";
+                context = 1048576; # 1M
+                drafting = "dflash2";
+                parallel = 1;
+                kv = "q4_0";
+              } {
+                "in" = ["text" "image"];
+                out = ["text"];
+                tools = true;
+                reasoning = true;
+                reasoning_efforts = ["low" "high" "max"];
+              };
           };
         };
 
@@ -309,6 +404,7 @@
                 propagation_timeout -1
                 propagation_delay 10s
               }
+              request_header X-Api-Key insecure
             '';
             "chat.seigra.net".extraConfig = ''
               reverse_proxy http://localhost:${toString config.services.open-webui.port}
