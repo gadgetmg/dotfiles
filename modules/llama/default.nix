@@ -5,7 +5,149 @@
       lib,
       config,
       ...
-    }: {
+    }: let
+      # Helpers to run container-based engines
+      containerName = name: lib.strings.replaceStrings ["/" ":"] ["_" "_"] name;
+      containerRun = name: runtimeArgs: image: engineArgs:
+        toString [
+          (lib.getExe pkgs.podman)
+          "run"
+          (lib.cli.toCommandLine (optionName: {
+              option = "--${optionName}";
+              sep = " ";
+              explicitBool = false;
+            }) ({
+                name = containerName name;
+                rm = true;
+                device = ["/dev/kfd" "/dev/dri"];
+                group-add = with config.users.groups; [render.gid video.gid];
+                security-opt = "seccomp=unconfined";
+                ulimit = "memlock=-1";
+              }
+              // runtimeArgs))
+          image
+          engineArgs
+        ];
+      containerStop = name: toString [(lib.getExe pkgs.podman) "stop" (containerName name)];
+
+      # Helper to launch llama-server in llama-swap with specified settings + opinionated defaults
+      mkLlama = name: settings: capabilities: let
+        version = "rocm-10.2-v20-6a72ead81-r604";
+      in {
+        ${name} = {
+          cmd =
+            containerRun name {
+              publish = "127.0.0.1:\${PORT}:9931";
+              volume = "/opt/models:/opt/models:ro";
+            }
+            "ghcr.io/stew675/llama-cpp-rdna-boosts:${version}"
+            (lib.cli.toCommandLine (optionName: {
+                option = "--${optionName}";
+                sep = " ";
+                explicitBool = false;
+              }) ({
+                  port = 9931;
+                  no-ui = true;
+                  n-gpu-layers = "all";
+                  no-mmproj-offload = true;
+                  override-tensor = "per_layer_token_embd=CPU,token_embd.weight=CPU";
+                  fit-target = "512";
+                  cache-type-k = "q8_0";
+                  cache-type-v = "q8_0";
+                  spec-type = "ngram-mod";
+                  load-mode = "none";
+                }
+                // settings));
+          cmdStop = containerStop name;
+          capabilities = {context = settings.ctx-size;} // capabilities;
+        };
+      };
+
+      # Helper to launch Strata
+      mkStrata = name: settings: capabilities: let
+        version = "0.2.39";
+      in {
+        ${name} = {
+          cmd =
+            containerRun name {
+              publish = "127.0.0.1:\${PORT}:8080";
+              shm-size = "2g";
+              stop-timeout = 120;
+              volume = [
+                "/opt/models:/opt/models:ro"
+                "/var/cache/llama-swap/strata/${containerName name}:/data"
+              ];
+              env = lib.mapAttrsToList (name: value: "${lib.strings.toUpper (builtins.replaceStrings ["-"] ["_"] name)}=${toString value}") (
+                {
+                  model-path = "/opt/models";
+                  api-key = "insecure";
+                  vision = "cpu";
+                }
+                // settings
+              );
+            }
+            "ghcr.io/niko1221/strata:${version}-rocm-gfx120x"
+            "";
+          cmdStop = containerStop name;
+          disablePassthroughAuth = true;
+          capabilities = {inherit (settings) context;} // capabilities;
+        };
+      };
+
+      # Helper to launch radiance
+      mkRadiance = name: settings: capabilities: let
+        version = "2.12.1";
+        ktqVersion = "0.7.4";
+        ktqPlugin = pkgs.fetchzip {
+          url = "https://codeberg.org/keptn42/radiance-ktq/releases/download/ktq-${version}-r${ktqVersion}/radiance-ktq-ktq-${version}-r${ktqVersion}-linux-x86_64-gfx1201.tar.gz";
+          hash = "sha256-NFWtaMyNpD1lenEL4dmN4snRyNutaN75yrB+rKFNFrY=";
+        };
+        radianceConfig = pkgs.writeText "radiance.json" (builtins.toJSON {
+          memory = {
+            host-headroom-mib = 0;
+            queue-reserve = 1;
+          };
+          server = {
+            allow-host = "llama.seigra.net";
+            host = "0.0.0.0";
+            port = "8000";
+            capabilities-cache = "/cache/capabilities.cache";
+          };
+          models = {
+            "${name}" =
+              {
+                max-num-seqs = 1;
+                kv-cache-dtype = "i8";
+                ngram-placement = "disk";
+                vision-tower-placement = "ram";
+                prefix-cache-mib = "16384";
+                prefix-cache-ttl = "0";
+                prefix-cache-save = "/cache/${containerName name}_prefix.cache";
+                expert-stats = "/cache/${containerName name}_expert.stats";
+              }
+              // settings;
+          };
+        });
+      in {
+        ${name} = {
+          cmd =
+            containerRun name {
+              publish = "127.0.0.1:\${PORT}:8000";
+              volume = [
+                "${ktqPlugin}:/plugins/ktq:ro"
+                "/opt/models:/opt/models:ro"
+                "/var/cache/llama-swap/radiance:/cache"
+                "${radianceConfig}:/etc/radiance/radiance.yaml:ro"
+              ];
+              env = "RADIANCE_HOME=/plugins/ktq:/opt/radiance/share/radiance";
+            }
+            "docker.io/stilldeadcode/radiance:${version}"
+            "--config /etc/radiance/radiance.yaml";
+          cmdStop = containerStop name;
+          capabilities = {context = settings.max-model-len;} // capabilities;
+        };
+      };
+    in {
       imports = [
         inputs.sops-nix.nixosModules.sops
         inputs.firecrawl-nix.nixosModules.default
@@ -72,206 +214,7 @@
           port = 8080;
           enable = true;
           validateConfigFile = false;
-          settings = let
-            # Helper to launch llama-server in llama-swap with specified settings + opinionated defaults
-            mkLlama = name: settings: capabilities: let
-              safeName = lib.strings.replaceStrings ["/" ":"] ["_" "_"] name;
-            in {
-              ${name} = {
-                cmd = toString [
-                  (lib.getExe pkgs.podman)
-                  "run"
-                  "--name"
-                  "llama-${safeName}"
-                  "--rm"
-                  "--device"
-                  "/dev/kfd"
-                  "--device"
-                  "/dev/dri"
-                  "--group-add"
-                  config.users.groups.render.gid
-                  "--group-add"
-                  config.users.groups.video.gid
-                  "--security-opt"
-                  "seccomp=unconfined"
-                  "--init"
-                  "--ulimit"
-                  "memlock=-1"
-                  "-v"
-                  "/opt/models:/opt/models:ro"
-                  "-p"
-                  "127.0.0.1:\${PORT}:9931"
-                  "ghcr.io/stew675/llama-cpp-rdna-boosts:rocm-10.2-v20-6a72ead81-r587"
-                  (lib.cli.toCommandLine (optionName: {
-                      option = "--${optionName}";
-                      sep = " ";
-                      explicitBool = false;
-                    }) ({
-                        port = 9931;
-                        no-ui = true;
-                        n-gpu-layers = "all";
-                        no-mmproj-offload = true;
-                        override-tensor = "per_layer_token_embd=CPU,token_embd.weight=CPU";
-                        fit-target = "512";
-                        cache-type-k = "q8_0";
-                        cache-type-v = "q8_0";
-                        spec-type = "ngram-mod";
-                        load-mode = "none";
-                      }
-                      // settings))
-                ];
-                cmdStop = toString [
-                  (lib.getExe pkgs.podman)
-                  "stop"
-                  "llama-${safeName}"
-                ];
-                capabilities = {context = settings.ctx-size;} // capabilities;
-              };
-            };
-            # Helper to launch Strata
-            mkStrata = name: settings: capabilities: let
-              safeName = lib.strings.replaceStrings ["/" ":"] ["_" "_"] name;
-              envArgs = set:
-                builtins.concatLists (
-                  lib.mapAttrsToList (
-                    name: value: let
-                      key = lib.replaceStrings ["-" "."] ["_" "_"] (lib.toUpper name);
-                    in ["-e" "${key}=${toString value}"]
-                  )
-                  set
-                );
-            in {
-              ${name} = {
-                cmd = toString [
-                  (lib.getExe pkgs.podman)
-                  "run"
-                  "--name"
-                  "strata-${safeName}"
-                  "--rm"
-                  "--device"
-                  "/dev/kfd"
-                  "--device"
-                  "/dev/dri"
-                  "--group-add"
-                  config.users.groups.render.gid
-                  "--group-add"
-                  config.users.groups.video.gid
-                  "--security-opt"
-                  "seccomp=unconfined"
-                  "--ulimit"
-                  "memlock=-1"
-                  "--shm-size"
-                  "2g"
-                  "--stop-timeout"
-                  "120"
-                  "-v"
-                  "/opt/models:/opt/models:ro"
-                  "-v"
-                  "/var/cache/llama-swap/strata/${safeName}:/data"
-                  (envArgs (
-                    {
-                      model-path = "/opt/models";
-                      api-key = "insecure";
-                      vision = "cpu";
-                    }
-                    // settings
-                  ))
-                  "-p"
-                  "127.0.0.1:\${PORT}:8080"
-                  "ghcr.io/niko1221/strata:0.2.37-rocm-gfx120x"
-                ];
-                cmdStop = toString [
-                  (lib.getExe pkgs.podman)
-                  "stop"
-                  "strata-${safeName}"
-                ];
-                disablePassthroughAuth = true;
-                capabilities = {inherit (settings) context;} // capabilities;
-              };
-            };
-            # Helper to launch radiance
-            mkRadiance = name: settings: capabilities: let
-              radianceName = lib.strings.replaceString ":" "_" name;
-              safeName = lib.strings.replaceString "/" "_" radianceName;
-              version = "2.12.1";
-              ktqVersion = "0.7.4";
-              ktqPlugin = pkgs.fetchzip {
-                url = "https://codeberg.org/keptn42/radiance-ktq/releases/download/ktq-${version}-r${ktqVersion}/radiance-ktq-ktq-${version}-r${ktqVersion}-linux-x86_64-gfx1201.tar.gz";
-                hash = "sha256-NFWtaMyNpD1lenEL4dmN4snRyNutaN75yrB+rKFNFrY=";
-              };
-              radianceConfig = pkgs.writeText "radiance.json" (builtins.toJSON {
-                memory = {
-                  host-headroom-mib = 0;
-                  queue-reserve = 1;
-                };
-                server = {
-                  allow-host = "llama.seigra.net";
-                  host = "0.0.0.0";
-                  port = "8000";
-                  capabilities-cache = "/cache/capabilities.cache";
-                };
-                models = {
-                  "${radianceName}" =
-                    {
-                      max-num-seqs = 1;
-                      kv-cache-dtype = "i8";
-                      ngram-placement = "disk";
-                      vision-tower-placement = "ram";
-                      prefix-cache-mib = "16384";
-                      prefix-cache-ttl = "0";
-                      prefix-cache-save = "/cache/${safeName}_prefix.cache";
-                      expert-stats = "/cache/${safeName}_expert.stats";
-                    }
-                    // settings;
-                };
-              });
-            in {
-              ${name} = {
-                cmd = toString [
-                  (lib.getExe pkgs.podman)
-                  "run"
-                  "--name"
-                  "radiance-${safeName}"
-                  "--rm"
-                  "--device"
-                  "/dev/kfd"
-                  "--device"
-                  "/dev/dri"
-                  "--group-add"
-                  config.users.groups.render.gid
-                  "--group-add"
-                  config.users.groups.video.gid
-                  "--security-opt"
-                  "seccomp=unconfined"
-                  "--init"
-                  "--ulimit"
-                  "memlock=-1"
-                  "-e"
-                  "RADIANCE_HOME=/plugins/ktq:/opt/radiance/share/radiance"
-                  "-v"
-                  "${ktqPlugin}:/plugins/ktq:ro"
-                  "-v"
-                  "/opt/models:/opt/models:ro"
-                  "-v"
-                  "/var/cache/llama-swap/radiance:/cache"
-                  "-v"
-                  "${radianceConfig}:/etc/radiance/radiance.yaml:ro"
-                  "-p"
-                  "127.0.0.1:\${PORT}:8000"
-                  "docker.io/stilldeadcode/radiance:${version}"
-                  "--config"
-                  "/etc/radiance/radiance.yaml"
-                ];
-                cmdStop = toString [
-                  (lib.getExe pkgs.podman)
-                  "stop"
-                  "radiance-${safeName}"
-                ];
-                useModelName = radianceName;
-                capabilities = {context = settings.max-model-len;} // capabilities;
-              };
-            };
-          in {
+          settings = {
             store.path = "/var/cache/llama-swap/metrics.db";
             healthCheckTimeout = 900;
             upstream = {
