@@ -193,7 +193,7 @@
             mkRadiance = name: settings: capabilities: let
               radianceName = lib.strings.replaceString ":" "_" name;
               safeName = lib.strings.replaceString "/" "_" radianceName;
-              version = "2.12.0";
+              version = "2.12.1";
               ktqVersion = "0.7.4";
               ktqPlugin = pkgs.fetchzip {
                 url = "https://codeberg.org/keptn42/radiance-ktq/releases/download/ktq-${version}-r${ktqVersion}/radiance-ktq-ktq-${version}-r${ktqVersion}-linux-x86_64-gfx1201.tar.gz";
