@@ -289,11 +289,11 @@
                 reasoning = true;
               }
               // mkLlama "meta/muse-glimmer-1.5" {
-                model = "/opt/models/Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf";
-                model-draft = "/opt/models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf";
-                mmproj = "/opt/models/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf";
+                model = "/opt/models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf";
+                model-draft = "/opt/models/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf";
+                mmproj = "/opt/models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf";
                 spec-type = "draft-dflash2,ngram-mod";
-                ctx-size = 327680; # 320k
+                ctx-size = 655360; # 640k
                 cache-type-k = "q5_1";
                 cache-type-v = "q5_1";
                 cache-type-k-draft = "q5_1";
@@ -311,7 +311,6 @@
                 context = 1048576; # 1M
                 drafting = "dflash2";
                 parallel = 1;
-                kv = "q4_0";
               } {
                 "in" = ["text" "image"];
                 out = ["text"];
