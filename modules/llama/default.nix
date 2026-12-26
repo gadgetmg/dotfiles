@@ -32,13 +32,14 @@
 
       # Helper to launch llama-server in llama-swap with specified settings + opinionated defaults
       mkLlama = name: settings: capabilities: let
-        version = "rocm-10.2-v20-6a72ead81-r604";
+        version = "rocm-10.2-v20-9c6a37dab-r639";
       in {
         ${name} = {
           cmd =
             containerRun name {
               publish = "127.0.0.1:\${PORT}:9931";
               volume = "/opt/models:/opt/models:ro";
+              env = ["GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB=256" "GGML_CUDA_DISABLE_GRAPHS=1"];
             }
             "ghcr.io/stew675/llama-cpp-rdna-boosts:${version}"
             (lib.cli.toCommandLine (optionName: {
@@ -51,21 +52,24 @@
                   n-gpu-layers = "all";
                   no-mmproj-offload = true;
                   override-tensor = "per_layer_token_embd=CPU,token_embd.weight=CPU";
-                  fit-target = "512";
+                  fit-target = 256;
                   cache-type-k = "q8_0";
                   cache-type-v = "q8_0";
+                  cache-type-k-draft = "q8_0";
+                  cache-type-v-draft = "q8_0";
                   spec-type = "ngram-mod";
                   load-mode = "none";
+                  ubatch-size = 2048;
                 }
                 // settings));
           cmdStop = containerStop name;
-          capabilities = {context = settings.ctx-size;} // capabilities;
+          capabilities = {context = settings.ctx-size or 0;} // capabilities;
         };
       };
 
       # Helper to launch Strata
       mkStrata = name: settings: capabilities: let
-        version = "0.2.39";
+        version = "0.2.44";
       in {
         ${name} = {
           cmd =
@@ -82,6 +86,12 @@
                   model-path = "/opt/models";
                   api-key = "insecure";
                   vision = "cpu";
+                  STRATA_ROUTE_TAIL_SKIP = 0;
+                  STRATA_ROUTE_PRIOR = 0;
+                  STRATA_ROUTE_RESIDENT = 0;
+                  STRATA_SELECT_WMMA = 0;
+                  STRATA_MMQ_KQ = 0;
+                  STRATA_HC_Q8 = 0;
                 }
                 // settings
               );
@@ -96,14 +106,15 @@
 
       # Helper to launch radiance
       mkRadiance = name: settings: capabilities: let
-        version = "2.12.1";
-        ktqVersion = "0.7.4";
+        version = "2.13.0";
+        ktqVersion = "0.7.8";
         ktqPlugin = pkgs.fetchzip {
-          url = "https://codeberg.org/keptn42/radiance-ktq/releases/download/ktq-${version}-r${ktqVersion}/radiance-ktq-ktq-${version}-r${ktqVersion}-linux-x86_64-gfx1201.tar.gz";
-          hash = "sha256-NFWtaMyNpD1lenEL4dmN4snRyNutaN75yrB+rKFNFrY=";
+          url = "https://git.radiance.stilldeadco.de/ktquant/radiance-ktq//releases/download/ktq-${version}-r${ktqVersion}/radiance-ktq-ktq-${version}-r${ktqVersion}-linux-x86_64-gfx1201.tar.gz";
+          hash = "sha256-3GnKp7d+6XjOHD/lksoZ4aX04ACWWnlQLyj6VyKLiPA=";
         };
         radianceConfig = pkgs.writeText "radiance.json" (builtins.toJSON {
           memory = {
+            gpu-headroom-mib = 0;
             host-headroom-mib = 0;
             queue-reserve = 1;
           };
@@ -116,12 +127,11 @@
           models = {
             "${name}" =
               {
-                max-num-seqs = 1;
                 kv-cache-dtype = "i8";
                 ngram-placement = "disk";
-                vision-tower-placement = "ram";
-                prefix-cache-mib = "16384";
-                prefix-cache-ttl = "0";
+                max-num-batched-tokens = 2048;
+                prefix-cache-mib = 8192;
+                prefix-cache-ttl = 0;
                 prefix-cache-save = "/cache/${containerName name}_prefix.cache";
                 expert-stats = "/cache/${containerName name}_expert.stats";
               }
@@ -139,7 +149,7 @@
                 "/var/cache/llama-swap/radiance:/cache"
                 "${radianceConfig}:/etc/radiance/radiance.yaml:ro"
               ];
-              env = "RADIANCE_HOME=/plugins/ktq:/opt/radiance/share/radiance";
+              env = ["RADIANCE_HOME=/plugins/ktq:/opt/radiance/share/radiance" "RADIANCE_CPU_TAIL=1"];
             }
             "docker.io/stilldeadcode/radiance:${version}"
             "--config /etc/radiance/radiance.yaml";
@@ -174,9 +184,10 @@
 
       systemd.tmpfiles.rules = [
         "d /var/lib/hermes/.hermes 0750 10000 10000 -"
-        "d /var/cache/llama-swap/radiance 0750 llama-swap llama-swap -"
+        "d /var/cache/llama-swap/radiance 0750 65532 65532 -"
         "d /var/cache/llama-swap/strata/qwen_qwen3.8-flash 0750 llama-swap llama-swap -"
         "d /var/cache/llama-swap/strata/mistralai_mistral-5-nano 0750 llama-swap llama-swap -"
+        "d /var/cache/llama-swap/strata/meta_muse-glimmer-1.5 0750 llama-swap llama-swap -"
       ];
 
       virtualisation.oci-containers.containers = {
@@ -227,10 +238,12 @@
               mkRadiance "qwen/qwen4-35b-a3b" {
                 model = "/opt/models/qwen4-35b-a3b-iq4r-v4-df2-1215.rad";
                 placement = "expert_tiered";
+                vision-tower-placement = "ram";
                 max-model-len = 1048576; # 1M
                 host-pool-mib = 8448;
                 max-num-seqs = 1;
                 kv-resident = 1;
+                num-speculative-tokens = 3;
               } {
                 "in" = ["text" "image"];
                 out = ["text"];
@@ -254,9 +267,11 @@
               // mkRadiance "thinkingmachines/inkling-2-mini" {
                 model = "/opt/models/inkling-2-mini-iq4r-v4.rad";
                 placement = "expert_tiered";
+                vision-tower-placement = "ram";
                 max-model-len = 327680; # 320k
                 host-pool-mib = 16384;
                 max-num-seqs = 1;
+                num-speculative-tokens = 3;
               } {
                 "in" = ["text" "image"];
                 out = ["text"];
@@ -266,9 +281,11 @@
               }
               // mkRadiance "qwen/qwen3.8-27b" {
                 model = "/opt/models/qwen3.8-27b-exl3-v3.1-2.50bpw.rad";
+                vision-tower-placement = "ram";
                 max-model-len = 262144; # 256k
-                max-num-seqs = 2;
+                max-num-seqs = 3;
                 kv-cache-dtype = "i4r";
+                max-num-batched-tokens = 512;
               } {
                 "in" = ["text" "image"];
                 out = ["text"];
@@ -278,22 +295,24 @@
               }
               // mkRadiance "liquid/lfm-3-1.7b" {
                 model = "/opt/models/lfm3-1.7b-iq8r.rad";
-                vision-tower-placement = "vram";
                 max-model-len = 262144; # 256k
-                default-max-tokens = 2097152;
                 max-num-seqs = 16;
               } {
                 "in" = ["text"];
                 out = ["text"];
                 tools = true;
                 reasoning = true;
+                context = 262144;
               }
               // mkLlama "meta/muse-glimmer-1.5" {
                 model = "/opt/models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf";
                 model-draft = "/opt/models/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf";
                 mmproj = "/opt/models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf";
+                kv-window = "auto";
                 spec-type = "draft-dflash2,ngram-mod";
-                ctx-size = 655360; # 640k
+                spec-draft-n-max = 15;
+                ctx-size = 1048576;
+                fit-target = 3072;
                 cache-type-k = "q5_1";
                 cache-type-v = "q5_1";
                 cache-type-k-draft = "q5_1";
@@ -317,6 +336,16 @@
                 tools = true;
                 reasoning = true;
                 reasoning_efforts = ["low" "high" "max"];
+              }
+              // mkRadiance "nvidia/nemotron-3.5-bolt" {
+                model = "/opt/models/nemotron-3.5-bolt-e4b-exl3-4.07bpw.rad";
+                max-model-len = 262144; # 256k
+                max-num-seqs = 8;
+              } {
+                "in" = ["text" "image"];
+                out = ["text"];
+                tools = true;
+                reasoning = true;
               };
           };
         };
