@@ -102,11 +102,6 @@
       flakePath = ./.;
       patchSpec = {
         nixpkgs.patches = [
-          # restic: readd fusermount patch
-          (fetchpatch {
-            url = "https://github.com/NixOS/nixpkgs/pull/601242.patch";
-            hash = "sha256-xOIrswBAVkgbJunYAefy0a/T1yAmRZcDkaUvFwyvaGE=";
-          })
         ];
       };
     };
