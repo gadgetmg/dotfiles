@@ -43,7 +43,7 @@
       docker
       rustdesk
       protonvpn
-      tailscale
+      netbird
       matt
       carbon
     ];

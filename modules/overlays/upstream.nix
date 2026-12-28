@@ -20,7 +20,7 @@
       unstable = import inputs.unstable config;
       inherit (final) fetchFromGitHub;
     in {
-      inherit (unstable) opencode onedrive caido llama-cpp;
+      inherit (unstable) opencode onedrive caido llama-cpp netbird;
       inherit (trunk) llama-swap;
       zen = inputs'.zen-browser.packages.default;
       foxbridge = prev.foxbridge.overrideAttrs (previousAttrs: rec {
