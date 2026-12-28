@@ -228,6 +228,7 @@
           settings = {
             store.path = "/var/cache/llama-swap/metrics.db";
             healthCheckTimeout = 900;
+            captureBuffer = 0;
             upstream = {
               ignorePaths = [
                 "^\\/history"
