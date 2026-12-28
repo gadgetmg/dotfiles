@@ -42,12 +42,9 @@
             exec ${lib.getExe config.services.displayManager.regreet.package}; swaymsg exit
           '';
         in {
-          command = "${(with pkgs; dbus)}/bin/dbus-run-session ${lib.getExe (with pkgs; sway)} -c ${greetd-sway-config}";
+          command = "${(with pkgs; dbus)}/bin/dbus-run-session env WLR_RENDERER=pixman ${lib.getExe (with pkgs; sway)} -c ${greetd-sway-config}";
         };
       };
-    };
-    systemd.services.greetd.environment = {
-      WLR_RENDERER = "pixman";
     };
 
     programs.gnupg.agent = {
