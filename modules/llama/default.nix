@@ -426,6 +426,7 @@
             LimitMEMLOCK = "infinity";
           };
         };
+        firecrawl-playwright.serviceConfig.KillSignal = "SIGINT";
       };
 
       networking = {
