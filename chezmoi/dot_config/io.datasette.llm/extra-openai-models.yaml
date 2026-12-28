@@ -1,4 +1,3 @@
-- model_id: LiquidAI/LFM3-1.7B-GGUF:Q4_K_M
-  model_name: LiquidAI/LFM3-1.7B-GGUF:Q4_K_M
-  api_base: https://chat.seigra.net/api/v1
-  api_key_name: chat.seigra.net
+- model_id: liquid/lfm-3-1.7b
+  model_name: liquid/lfm-3-1.7b
+  api_base: https://llama.seigra.net/v1

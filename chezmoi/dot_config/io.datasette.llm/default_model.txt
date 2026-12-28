@@ -1,1 +1,1 @@
-LiquidAI/LFM3-1.7B-GGUF:Q4_K_M
+liquid/lfm-3-1.7b
