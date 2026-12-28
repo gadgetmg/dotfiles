@@ -1,5 +1,6 @@
 {withSystem, ...}: {
   flake.modules.nixos.common = {config, ...}: {
+    boot.plymouth.enable = true;
     nixpkgs.pkgs = withSystem config.nixpkgs.hostPlatform.system ({pkgs, ...}: pkgs);
     nix = {
       channel.enable = false;
