@@ -24,6 +24,6 @@ profile {
   output "Samsung Electric Company SAMSUNG 0x01000E00" {
     mode 1920x1080@120Hz
     adaptive_sync on
-    scale 1.35
+    scale 1
   }
 }
