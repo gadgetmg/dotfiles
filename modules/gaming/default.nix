@@ -81,6 +81,8 @@
         '';
       };
 
+      hardware.xone.enable = true;
+
       services = {
         envfs.enable = true;
         pipewire.lowLatency = {
@@ -101,9 +103,17 @@
           platformOptimizations.enable = true;
           remotePlay.openFirewall = true;
           localNetworkGameTransfers.openFirewall = true;
-          extraPackages = with pkgs; [gamescope];
+          extraPackages = with pkgs; [
+            gamescope
+            steamtinkerlaunch
+            winetricks
+          ];
           extraCompatPackages = with pkgs; [
             proton-cachyos-x86_64-v3
+            proton-ge-bin
+            proton-wineland-v3-bin
+            proton-wineland-wow64-bin
+            steamtinkerlaunch
           ];
         };
         gamescope.enable = true;
